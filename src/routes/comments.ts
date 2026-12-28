@@ -19,6 +19,7 @@ import {
   getRequestIp,
   moderateCommentSubmission,
 } from '../comment-security';
+import { bumpPublicCacheVersion, runInBackground } from '../public-site/cache';
 
 const comments = new Hono<AppEnv>();
 
@@ -431,10 +432,15 @@ comments.post('/', optionalAuthMiddleware, async (c) => {
       settings.gravatar_base_url
     );
 
-    // Trigger webhook for comment creation
-    await sendWebhook(c.env, 'comment.created', formattedComment);
+    // Trigger webhook and email notifications asynchronously
+    runInBackground(c, sendWebhook(c.env, 'comment.created', formattedComment));
 
-    c.executionCtx.waitUntil(
+    if (commentStatus === 'approved' && !userId) {
+      runInBackground(c, bumpPublicCacheVersion(c.env));
+    }
+
+    runInBackground(
+      c,
       sendCommentNotifications(c.env, {
         comment: newComment,
         parentComment: parentCommentRecord,
@@ -575,8 +581,8 @@ comments.put('/:id', authMiddleware, async (c) => {
       settings.gravatar_base_url
     );
 
-    // Trigger webhook for comment update
-    await sendWebhook(c.env, 'comment.updated', formattedComment);
+    // Trigger webhook asynchronously
+    runInBackground(c, sendWebhook(c.env, 'comment.updated', formattedComment));
 
     if (existingComment.status !== 'approved' && nextStatus === 'approved') {
       const parentCommentRecord = updatedComment.parent_id
@@ -587,7 +593,8 @@ comments.put('/:id', authMiddleware, async (c) => {
             .first<ParentCommentRecord>()
         : null;
 
-      c.executionCtx.waitUntil(
+      runInBackground(
+        c,
         sendCommentNotifications(c.env, {
           comment: updatedComment,
           parentComment: parentCommentRecord,
@@ -656,8 +663,8 @@ comments.delete('/:id', authMiddleware, async (c) => {
         settings.gravatar_base_url
       );
 
-      // Trigger webhook for comment deletion
-      await sendWebhook(c.env, 'comment.deleted', formattedComment);
+      // Trigger webhook for comment deletion asynchronously
+      runInBackground(c, sendWebhook(c.env, 'comment.deleted', formattedComment));
 
       return c.json({ deleted: true, previous: formattedComment });
     } else {
@@ -688,8 +695,8 @@ comments.delete('/:id', authMiddleware, async (c) => {
         settings.gravatar_base_url
       );
 
-      // Trigger webhook for comment update
-      await sendWebhook(c.env, 'comment.updated', formattedComment);
+      // Trigger webhook for comment update asynchronously
+      runInBackground(c, sendWebhook(c.env, 'comment.updated', formattedComment));
 
       return c.json(formattedComment);
     }

@@ -16,6 +16,7 @@ import {
   sendWebhook
 } from '../utils';
 import { authMiddleware, optionalAuthMiddleware, requireRole, canEditPost, canDeletePost, canPublishPost } from '../auth';
+import { runInBackground } from '../public-site/cache';
 
 const posts = new Hono<AppEnv>();
 const POST_STATUSES = new Set(['publish', 'draft', 'pending', 'private', 'trash']);
@@ -51,98 +52,91 @@ posts.get('/', optionalAuthMiddleware, async (c) => {
       return createWPError('rest_not_logged_in', 'You are not currently logged in.', 401);
     }
 
-    let query = 'SELECT * FROM posts WHERE post_type = ?';
-    const params: any[] = ['post'];
+    const filters: string[] = ['post_type = ?'];
+    const filterParams: any[] = ['post'];
 
     if (!includeAllStatuses) {
-      query += ' AND status = ?';
-      params.push(status);
+      filters.push('status = ?');
+      filterParams.push(status);
     }
 
     if (user && (includeAllStatuses || status !== 'publish') && !isEditorRole(user)) {
-      query += ' AND author_id = ?';
-      params.push(user.userId);
+      filters.push('author_id = ?');
+      filterParams.push(user.userId);
     }
 
     if (author) {
-      query += ' AND author_id = ?';
-      params.push(parseInt(author));
+      filters.push('author_id = ?');
+      filterParams.push(parseInt(author));
     }
 
     // Filter by slug
     if (slug) {
-      query += ' AND slug = ?';
-      params.push(slug);
+      filters.push('slug = ?');
+      filterParams.push(slug);
     }
 
     // Filter by sticky
     if (sticky !== undefined) {
       const stickyValue = sticky === 'true' || sticky === '1' ? 1 : 0;
-      query += ' AND sticky = ?';
-      params.push(stickyValue);
+      filters.push('sticky = ?');
+      filterParams.push(stickyValue);
     }
 
-    // Filter by categories (支持ID或slug)
+    // Filter by categories (支持ID或slug) - resolve once for both list and count queries
     if (categories) {
-      const categoryValues = categories.split(',');
-
-      // 判断是ID还是slug
+      const categoryValues = categories.split(',').map((val: string) => val.trim()).filter(Boolean);
       const isNumeric = categoryValues.every((val: string) => !isNaN(parseInt(val)));
+      let categoryIds: number[] = [];
 
       if (isNumeric) {
-        // 如果是数字ID
-        const categoryIds = categoryValues.map((id: string) => parseInt(id));
-        query += ` AND id IN (SELECT post_id FROM post_categories WHERE category_id IN (${categoryIds.map(() => '?').join(',')}))`;
-        params.push(...categoryIds);
-      } else {
-        // 如果是slug，先查询对应的分类ID
+        categoryIds = categoryValues.map((id: string) => parseInt(id));
+      } else if (categoryValues.length > 0) {
         const slugPlaceholders = categoryValues.map(() => '?').join(',');
         const categoryResult = await c.env.DB.prepare(
           `SELECT id FROM categories WHERE slug IN (${slugPlaceholders})`
         ).bind(...categoryValues).all<{ id: number }>();
+        categoryIds = categoryResult.results.map((cat) => cat.id);
+      }
 
-        const categoryIds = categoryResult.results.map((cat) => cat.id);
-
-        if (categoryIds.length > 0) {
-          query += ` AND id IN (SELECT post_id FROM post_categories WHERE category_id IN (${categoryIds.map(() => '?').join(',')}))`;
-          params.push(...categoryIds);
-        } else {
-          // 如果找不到对应的分类，返回空结果
-          query += ' AND 1=0'; // 添加永假条件，返回空结果
-        }
+      if (categoryIds.length > 0) {
+        filters.push(`id IN (SELECT post_id FROM post_categories WHERE category_id IN (${categoryIds.map(() => '?').join(',')}))`);
+        filterParams.push(...categoryIds);
+      } else {
+        filters.push('1 = 0');
       }
     }
 
-    // Filter by tags (支持ID或slug)
+    // Filter by tags (支持ID或slug) - resolve once for both list and count queries
     if (tags) {
-      const tagValues = tags.split(',');
+      const tagValues = tags.split(',').map((val: string) => val.trim()).filter(Boolean);
       const isNumeric = tagValues.every((val: string) => !isNaN(parseInt(val)));
+      let tagIds: number[] = [];
 
       if (isNumeric) {
-        const tagIds = tagValues.map((id: string) => parseInt(id));
-        query += ` AND id IN (SELECT post_id FROM post_tags WHERE tag_id IN (${tagIds.map(() => '?').join(',')}))`;
-        params.push(...tagIds);
-      } else {
+        tagIds = tagValues.map((id: string) => parseInt(id));
+      } else if (tagValues.length > 0) {
         const slugPlaceholders = tagValues.map(() => '?').join(',');
         const tagResult = await c.env.DB.prepare(
           `SELECT id FROM tags WHERE slug IN (${slugPlaceholders})`
         ).bind(...tagValues).all<{ id: number }>();
+        tagIds = tagResult.results.map((tag) => tag.id);
+      }
 
-        const tagIds = tagResult.results.map((tag) => tag.id);
-
-        if (tagIds.length > 0) {
-          query += ` AND id IN (SELECT post_id FROM post_tags WHERE tag_id IN (${tagIds.map(() => '?').join(',')}))`;
-          params.push(...tagIds);
-        } else {
-          query += ' AND 1=0';
-        }
+      if (tagIds.length > 0) {
+        filters.push(`id IN (SELECT post_id FROM post_tags WHERE tag_id IN (${tagIds.map(() => '?').join(',')}))`);
+        filterParams.push(...tagIds);
+      } else {
+        filters.push('1 = 0');
       }
     }
 
     if (search) {
-      query += ' AND (title LIKE ? OR content LIKE ? OR excerpt LIKE ? OR slug LIKE ?)';
-      params.push(`%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`);
+      filters.push('(title LIKE ? OR content LIKE ? OR excerpt LIKE ? OR slug LIKE ?)');
+      filterParams.push(`%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`);
     }
+
+    const whereClause = filters.join(' AND ');
 
     // Order
     const orderMap: Record<string, string> = {
@@ -152,129 +146,66 @@ posts.get('/', optionalAuthMiddleware, async (c) => {
       id: 'id'
     };
     const orderColumn = orderMap[orderby] || 'COALESCE(published_at, created_at)';
-    query += ` ORDER BY ${orderColumn} ${order} LIMIT ? OFFSET ?`;
-    params.push(perPage, offset);
+    const query = `SELECT * FROM posts WHERE ${whereClause} ORDER BY ${orderColumn} ${order} LIMIT ? OFFSET ?`;
+    const countQuery = `SELECT COUNT(*) as count FROM posts WHERE ${whereClause}`;
 
-    const result = await c.env.DB.prepare(query).bind(...params).all<Post>();
-
-    // Get total count
-    let countQuery = 'SELECT COUNT(*) as count FROM posts WHERE post_type = ?';
-    const countParams: any[] = ['post'];
-
-    if (!includeAllStatuses) {
-      countQuery += ' AND status = ?';
-      countParams.push(status);
-    }
-
-    if (user && (includeAllStatuses || status !== 'publish') && !isEditorRole(user)) {
-      countQuery += ' AND author_id = ?';
-      countParams.push(user.userId);
-    }
-
-    if (author) {
-      countQuery += ' AND author_id = ?';
-      countParams.push(parseInt(author));
-    }
-    // Filter by slug
-    if (slug) {
-      countQuery += ' AND slug = ?';
-      countParams.push(slug);
-    }
-    // Filter by sticky
-    if (sticky !== undefined) {
-      const stickyValue = sticky === 'true' || sticky === '1' ? 1 : 0;
-      countQuery += ' AND sticky = ?';
-      countParams.push(stickyValue);
-    }
-    // Filter by categories (支持ID或slug)
-    if (categories) {
-      const categoryValues = categories.split(',');
-      const isNumeric = categoryValues.every((val: string) => !isNaN(parseInt(val)));
-
-      if (isNumeric) {
-        const categoryIds = categoryValues.map((id: string) => parseInt(id));
-        countQuery += ` AND id IN (SELECT post_id FROM post_categories WHERE category_id IN (${categoryIds.map(() => '?').join(',')}))`;
-        countParams.push(...categoryIds);
-      } else {
-        // 使用前面查询到的categoryIds
-        const slugPlaceholders = categoryValues.map(() => '?').join(',');
-        const categoryResult = await c.env.DB.prepare(
-          `SELECT id FROM categories WHERE slug IN (${slugPlaceholders})`
-        ).bind(...categoryValues).all<{ id: number }>();
-
-        const categoryIds = categoryResult.results.map((cat) => cat.id);
-
-        if (categoryIds.length > 0) {
-          countQuery += ` AND id IN (SELECT post_id FROM post_categories WHERE category_id IN (${categoryIds.map(() => '?').join(',')}))`;
-          countParams.push(...categoryIds);
-        } else {
-          countQuery += ' AND 1=0';
-        }
-      }
-    }
-    // Filter by tags (支持ID或slug)
-    if (tags) {
-      const tagValues = tags.split(',');
-      const isNumeric = tagValues.every((val: string) => !isNaN(parseInt(val)));
-
-      if (isNumeric) {
-        const tagIds = tagValues.map((id: string) => parseInt(id));
-        countQuery += ` AND id IN (SELECT post_id FROM post_tags WHERE tag_id IN (${tagIds.map(() => '?').join(',')}))`;
-        countParams.push(...tagIds);
-      } else {
-        const slugPlaceholders = tagValues.map(() => '?').join(',');
-        const tagResult = await c.env.DB.prepare(
-          `SELECT id FROM tags WHERE slug IN (${slugPlaceholders})`
-        ).bind(...tagValues).all<{ id: number }>();
-
-        const tagIds = tagResult.results.map((tag) => tag.id);
-
-        if (tagIds.length > 0) {
-          countQuery += ` AND id IN (SELECT post_id FROM post_tags WHERE tag_id IN (${tagIds.map(() => '?').join(',')}))`;
-          countParams.push(...tagIds);
-        } else {
-          countQuery += ' AND 1=0';
-        }
-      }
-    }
-    if (search) {
-      countQuery += ' AND (title LIKE ? OR content LIKE ? OR excerpt LIKE ? OR slug LIKE ?)';
-      countParams.push(`%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`);
-    }
-
-    const countResult = await c.env.DB.prepare(countQuery).bind(...countParams).first<{ count: number }>();
+    const [result, countResult] = await Promise.all([
+      c.env.DB.prepare(query).bind(...filterParams, perPage, offset).all<Post>(),
+      c.env.DB.prepare(countQuery).bind(...filterParams).first<{ count: number }>()
+    ]);
     const totalItems = countResult?.count || 0;
 
-    // Get categories and tags for each post
-    const formattedPosts = await Promise.all(
-      result.results.map(async (post) => {
-        // Get categories
-        const categoryResult = await c.env.DB.prepare(
-          'SELECT category_id FROM post_categories WHERE post_id = ?'
-        )
-          .bind(post.id)
-          .all<{ category_id: number }>();
-        const categoryIds = categoryResult.results.map((r) => r.category_id);
+    // Batch-fetch categories and tags for all posts on this page (eliminates N+1 queries)
+    const postIds = result.results.map((post) => post.id);
+    const categoriesByPost = new Map<number, number[]>();
+    const tagsByPost = new Map<number, number[]>();
 
-        // Get tags
-        const tagResult = await c.env.DB.prepare(
-          'SELECT tag_id FROM post_tags WHERE post_id = ?'
-        )
-          .bind(post.id)
-          .all<{ tag_id: number }>();
-        const tagIds = tagResult.results.map((r) => r.tag_id);
+    if (postIds.length > 0) {
+      const placeholders = postIds.map(() => '?').join(',');
+      const [categoryRows, tagRows] = await Promise.all([
+        c.env.DB.prepare(
+          `SELECT post_id, category_id FROM post_categories WHERE post_id IN (${placeholders})`
+        ).bind(...postIds).all<{ post_id: number; category_id: number }>(),
+        c.env.DB.prepare(
+          `SELECT post_id, tag_id FROM post_tags WHERE post_id IN (${placeholders})`
+        ).bind(...postIds).all<{ post_id: number; tag_id: number }>()
+      ]);
 
-        return formatPostResponse(post, baseUrl, categoryIds, tagIds);
-      })
+      for (const row of categoryRows.results || []) {
+        const list = categoriesByPost.get(row.post_id) || [];
+        list.push(row.category_id);
+        categoriesByPost.set(row.post_id, list);
+      }
+
+      for (const row of tagRows.results || []) {
+        const list = tagsByPost.get(row.post_id) || [];
+        list.push(row.tag_id);
+        tagsByPost.set(row.post_id, list);
+      }
+    }
+
+    const formattedPosts = result.results.map((post) =>
+      formatPostResponse(
+        post,
+        baseUrl,
+        categoriesByPost.get(post.id) || [],
+        tagsByPost.get(post.id) || [],
+        settings.media_cdn_url
+      )
     );
 
     // Add pagination headers
-    const headers = buildPaginationHeaders(
-      page,
-      perPage,
-      totalItems,
-      `${baseUrl}/wp-json/wp/v2/posts`
-    );
+    const headers: Record<string, string> = {
+      ...buildPaginationHeaders(
+        page,
+        perPage,
+        totalItems,
+        `${baseUrl}/wp-json/wp/v2/posts`
+      ),
+      'Cache-Control': !user && status === 'publish' && !search
+        ? 'public, max-age=60, s-maxage=300, stale-while-revalidate=600'
+        : 'private, no-store',
+    };
 
     return c.json(formattedPosts, 200, headers);
   } catch (error: any) {
@@ -304,28 +235,37 @@ posts.get('/:id', optionalAuthMiddleware, async (c) => {
       return createWPError('rest_post_invalid_id', 'Invalid post ID.', 404);
     }
 
-    // Get categories
-    const categoryResult = await c.env.DB.prepare(
-      'SELECT category_id FROM post_categories WHERE post_id = ?'
-    )
-      .bind(id)
-      .all<{ category_id: number }>();
+    // Get categories and tags in parallel
+    const [categoryResult, tagResult] = await Promise.all([
+      c.env.DB.prepare('SELECT category_id FROM post_categories WHERE post_id = ?')
+        .bind(id)
+        .all<{ category_id: number }>(),
+      c.env.DB.prepare('SELECT tag_id FROM post_tags WHERE post_id = ?')
+        .bind(id)
+        .all<{ tag_id: number }>()
+    ]);
     const categoryIds = categoryResult.results.map((r) => r.category_id);
-
-    // Get tags
-    const tagResult = await c.env.DB.prepare('SELECT tag_id FROM post_tags WHERE post_id = ?')
-      .bind(id)
-      .all<{ tag_id: number }>();
     const tagIds = tagResult.results.map((r) => r.tag_id);
 
     // Admin/editor loads should not inflate public view counts.
     if (!user) {
-      await c.env.DB.prepare('UPDATE posts SET view_count = view_count + 1 WHERE id = ?')
-        .bind(id)
-        .run();
+      runInBackground(
+        c,
+        c.env.DB.prepare('UPDATE posts SET view_count = view_count + 1 WHERE id = ?')
+          .bind(id)
+          .run()
+      );
     }
 
-    return c.json(formatPostResponse(post, baseUrl, categoryIds, tagIds));
+    return c.json(
+      formatPostResponse(post, baseUrl, categoryIds, tagIds, settings.media_cdn_url),
+      200,
+      {
+        'Cache-Control': !user && post.status === 'publish'
+          ? 'public, max-age=60, s-maxage=300, stale-while-revalidate=600'
+          : 'private, no-store',
+      }
+    );
   } catch (error: any) {
     return createWPError('server_error', error.message, 500);
   }
@@ -418,34 +358,28 @@ posts.post('/', authMiddleware, requireRole('administrator', 'editor', 'author',
 
     const postId = result.meta.last_row_id;
 
-    // Add categories
+    // Batch insert categories and tags
+    const taxonomyStatements: D1PreparedStatement[] = [];
     if (categories && Array.isArray(categories)) {
       for (const categoryId of categories) {
-        await c.env.DB.prepare(
-          'INSERT OR IGNORE INTO post_categories (post_id, category_id) VALUES (?, ?)'
-        )
-          .bind(postId, categoryId)
-          .run();
-
-        // Update category count
-        await c.env.DB.prepare('UPDATE categories SET count = count + 1 WHERE id = ?')
-          .bind(categoryId)
-          .run();
+        taxonomyStatements.push(
+          c.env.DB.prepare('INSERT OR IGNORE INTO post_categories (post_id, category_id) VALUES (?, ?)').bind(postId, categoryId),
+          c.env.DB.prepare('UPDATE categories SET count = count + 1 WHERE id = ?').bind(categoryId)
+        );
       }
     }
 
-    // Add tags
     if (tags && Array.isArray(tags)) {
       for (const tagId of tags) {
-        await c.env.DB.prepare('INSERT OR IGNORE INTO post_tags (post_id, tag_id) VALUES (?, ?)')
-          .bind(postId, tagId)
-          .run();
-
-        // Update tag count
-        await c.env.DB.prepare('UPDATE tags SET count = count + 1 WHERE id = ?')
-          .bind(tagId)
-          .run();
+        taxonomyStatements.push(
+          c.env.DB.prepare('INSERT OR IGNORE INTO post_tags (post_id, tag_id) VALUES (?, ?)').bind(postId, tagId),
+          c.env.DB.prepare('UPDATE tags SET count = count + 1 WHERE id = ?').bind(tagId)
+        );
       }
+    }
+
+    if (taxonomyStatements.length > 0) {
+      await c.env.DB.batch(taxonomyStatements);
     }
 
     // Get the created post
@@ -453,16 +387,13 @@ posts.post('/', authMiddleware, requireRole('administrator', 'editor', 'author',
       .bind(postId)
       .first<Post>();
 
-    const formattedPost = formatPostResponse(createdPost!, baseUrl, categories || [], tags || []);
+    const formattedPost = formatPostResponse(createdPost!, baseUrl, categories || [], tags || [], settings.media_cdn_url);
 
-    // Trigger webhook for post creation
-    // Only send one event to avoid duplicate deployments for deploy hooks
+    // Trigger webhook asynchronously
     if (postStatus === 'publish') {
-      // For published posts, send published event (most important for deploy hooks)
-      await sendWebhook(c.env, 'post.published', formattedPost);
+      runInBackground(c, sendWebhook(c.env, 'post.published', formattedPost));
     } else {
-      // For drafts and other statuses, send created event
-      await sendWebhook(c.env, 'post.created', formattedPost);
+      runInBackground(c, sendWebhook(c.env, 'post.created', formattedPost));
     }
 
     return c.json(formattedPost, 201);
@@ -632,9 +563,10 @@ posts.put('/:id', authMiddleware, async (c) => {
 
     await c.env.DB.prepare(updateQuery).bind(...params).run();
 
+    const taxonomyBatch: D1PreparedStatement[] = [];
+
     // Update categories if provided
     if (categories && Array.isArray(categories)) {
-      // Remove old categories
       const oldCategories = await c.env.DB.prepare(
         'SELECT category_id FROM post_categories WHERE post_id = ?'
       )
@@ -642,82 +574,63 @@ posts.put('/:id', authMiddleware, async (c) => {
         .all<{ category_id: number }>();
 
       for (const oldCat of oldCategories.results) {
-        await c.env.DB.prepare('UPDATE categories SET count = count - 1 WHERE id = ?')
-          .bind(oldCat.category_id)
-          .run();
+        taxonomyBatch.push(
+          c.env.DB.prepare('UPDATE categories SET count = MAX(count - 1, 0) WHERE id = ?').bind(oldCat.category_id)
+        );
       }
 
-      await c.env.DB.prepare('DELETE FROM post_categories WHERE post_id = ?').bind(id).run();
+      taxonomyBatch.push(c.env.DB.prepare('DELETE FROM post_categories WHERE post_id = ?').bind(id));
 
-      // Add new categories
       for (const categoryId of categories) {
-        await c.env.DB.prepare(
-          'INSERT OR IGNORE INTO post_categories (post_id, category_id) VALUES (?, ?)'
-        )
-          .bind(id, categoryId)
-          .run();
-
-        await c.env.DB.prepare('UPDATE categories SET count = count + 1 WHERE id = ?')
-          .bind(categoryId)
-          .run();
+        taxonomyBatch.push(
+          c.env.DB.prepare('INSERT OR IGNORE INTO post_categories (post_id, category_id) VALUES (?, ?)').bind(id, categoryId),
+          c.env.DB.prepare('UPDATE categories SET count = count + 1 WHERE id = ?').bind(categoryId)
+        );
       }
     }
 
     // Update tags if provided
     if (tags && Array.isArray(tags)) {
-      // Remove old tags
       const oldTags = await c.env.DB.prepare('SELECT tag_id FROM post_tags WHERE post_id = ?')
         .bind(id)
         .all<{ tag_id: number }>();
 
       for (const oldTag of oldTags.results) {
-        await c.env.DB.prepare('UPDATE tags SET count = count - 1 WHERE id = ?')
-          .bind(oldTag.tag_id)
-          .run();
+        taxonomyBatch.push(
+          c.env.DB.prepare('UPDATE tags SET count = MAX(count - 1, 0) WHERE id = ?').bind(oldTag.tag_id)
+        );
       }
 
-      await c.env.DB.prepare('DELETE FROM post_tags WHERE post_id = ?').bind(id).run();
+      taxonomyBatch.push(c.env.DB.prepare('DELETE FROM post_tags WHERE post_id = ?').bind(id));
 
-      // Add new tags
       for (const tagId of tags) {
-        await c.env.DB.prepare('INSERT OR IGNORE INTO post_tags (post_id, tag_id) VALUES (?, ?)')
-          .bind(id, tagId)
-          .run();
-
-        await c.env.DB.prepare('UPDATE tags SET count = count + 1 WHERE id = ?')
-          .bind(tagId)
-          .run();
+        taxonomyBatch.push(
+          c.env.DB.prepare('INSERT OR IGNORE INTO post_tags (post_id, tag_id) VALUES (?, ?)').bind(id, tagId),
+          c.env.DB.prepare('UPDATE tags SET count = count + 1 WHERE id = ?').bind(tagId)
+        );
       }
     }
 
-    // Get updated post
-    const updatedPost = await c.env.DB.prepare('SELECT * FROM posts WHERE id = ?')
-      .bind(id)
-      .first<Post>();
+    if (taxonomyBatch.length > 0) {
+      await c.env.DB.batch(taxonomyBatch);
+    }
 
-    // Get categories and tags
-    const categoryResult = await c.env.DB.prepare(
-      'SELECT category_id FROM post_categories WHERE post_id = ?'
-    )
-      .bind(id)
-      .all<{ category_id: number }>();
+    // Get updated post, categories, and tags in parallel
+    const [updatedPost, categoryResult, tagResult] = await Promise.all([
+      c.env.DB.prepare('SELECT * FROM posts WHERE id = ?').bind(id).first<Post>(),
+      c.env.DB.prepare('SELECT category_id FROM post_categories WHERE post_id = ?').bind(id).all<{ category_id: number }>(),
+      c.env.DB.prepare('SELECT tag_id FROM post_tags WHERE post_id = ?').bind(id).all<{ tag_id: number }>()
+    ]);
     const categoryIds = categoryResult.results.map((r) => r.category_id);
-
-    const tagResult = await c.env.DB.prepare('SELECT tag_id FROM post_tags WHERE post_id = ?')
-      .bind(id)
-      .all<{ tag_id: number }>();
     const tagIds = tagResult.results.map((r) => r.tag_id);
 
-    // Trigger webhook for post update
-    const formattedPost = formatPostResponse(updatedPost!, baseUrl, categoryIds, tagIds);
+    const formattedPost = formatPostResponse(updatedPost!, baseUrl, categoryIds, tagIds, settings.media_cdn_url);
 
-    // Send webhook notifications
+    // Send webhook notifications asynchronously
     if (status === 'publish' && existingPost.status !== 'publish') {
-      // Post was just published
-      await sendWebhook(c.env, 'post.published', formattedPost);
+      runInBackground(c, sendWebhook(c.env, 'post.published', formattedPost));
     } else {
-      // Regular update
-      await sendWebhook(c.env, 'post.updated', formattedPost);
+      runInBackground(c, sendWebhook(c.env, 'post.updated', formattedPost));
     }
 
     return c.json(formattedPost);
@@ -793,8 +706,8 @@ posts.post('/:id/restore', authMiddleware, async (c) => {
       .all<{ tag_id: number }>();
     const tagIds = tagResult.results.map((r) => r.tag_id);
 
-    const formattedPost = formatPostResponse(restoredPost!, baseUrl, categoryIds, tagIds);
-    await sendWebhook(c.env, 'post.updated', formattedPost);
+    const formattedPost = formatPostResponse(restoredPost!, baseUrl, categoryIds, tagIds, settings.media_cdn_url);
+    runInBackground(c, sendWebhook(c.env, 'post.updated', formattedPost));
 
     return c.json(formattedPost);
   } catch (error: any) {
@@ -830,42 +743,33 @@ posts.delete('/:id', authMiddleware, async (c) => {
     }
 
     if (force) {
-      // Permanently delete
-      await c.env.DB.prepare('DELETE FROM posts WHERE id = ?').bind(id).run();
-      await c.env.DB.prepare('DELETE FROM post_categories WHERE post_id = ?').bind(id).run();
-      await c.env.DB.prepare('DELETE FROM post_tags WHERE post_id = ?').bind(id).run();
-      await c.env.DB.prepare('DELETE FROM post_meta WHERE post_id = ?').bind(id).run();
+      // Permanently delete in a single batch
+      await c.env.DB.batch([
+        c.env.DB.prepare('DELETE FROM posts WHERE id = ?').bind(id),
+        c.env.DB.prepare('DELETE FROM post_categories WHERE post_id = ?').bind(id),
+        c.env.DB.prepare('DELETE FROM post_tags WHERE post_id = ?').bind(id),
+        c.env.DB.prepare('DELETE FROM post_meta WHERE post_id = ?').bind(id),
+      ]);
 
-      const formattedPost = formatPostResponse(post, baseUrl);
-
-      // Trigger webhook for post deletion
-      await sendWebhook(c.env, 'post.deleted', formattedPost);
+      const formattedPost = formatPostResponse(post, baseUrl, [], [], settings.media_cdn_url);
+      runInBackground(c, sendWebhook(c.env, 'post.deleted', formattedPost));
 
       return c.json({ deleted: true, previous: formattedPost });
     } else {
       const now = new Date().toISOString();
 
-      await c.env.DB.prepare('DELETE FROM post_meta WHERE post_id = ? AND meta_key = ?')
-        .bind(id, '_previous_status')
-        .run();
-
-      await c.env.DB.prepare('INSERT INTO post_meta (post_id, meta_key, meta_value) VALUES (?, ?, ?)')
-        .bind(id, '_previous_status', post.status)
-        .run();
-
-      // Move to trash
-      await c.env.DB.prepare('UPDATE posts SET status = ?, updated_at = ? WHERE id = ?')
-        .bind('trash', now, id)
-        .run();
+      await c.env.DB.batch([
+        c.env.DB.prepare('DELETE FROM post_meta WHERE post_id = ? AND meta_key = ?').bind(id, '_previous_status'),
+        c.env.DB.prepare('INSERT INTO post_meta (post_id, meta_key, meta_value) VALUES (?, ?, ?)').bind(id, '_previous_status', post.status),
+        c.env.DB.prepare('UPDATE posts SET status = ?, updated_at = ? WHERE id = ?').bind('trash', now, id),
+      ]);
 
       const trashedPost = await c.env.DB.prepare('SELECT * FROM posts WHERE id = ?')
         .bind(id)
         .first<Post>();
 
-      const formattedPost = formatPostResponse(trashedPost!, baseUrl);
-
-      // Trigger webhook for post update (status changed to trash)
-      await sendWebhook(c.env, 'post.updated', formattedPost);
+      const formattedPost = formatPostResponse(trashedPost!, baseUrl, [], [], settings.media_cdn_url);
+      runInBackground(c, sendWebhook(c.env, 'post.updated', formattedPost));
 
       return c.json(formattedPost);
     }

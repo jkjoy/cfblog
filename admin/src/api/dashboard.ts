@@ -11,7 +11,23 @@ async function fetchCount(path: string, token: string): Promise<number> {
   return Array.isArray(data) ? data.length : 0;
 }
 
+const STAT_KEYS: StatKey[] = ['posts', 'pages', 'comments', 'categories', 'tags', 'media', 'links', 'users', 'moments'];
+
 export async function fetchDashboardStats(role: string, token = '') {
+  try {
+    const response = await apiFetch('/stats', {}, token);
+    const data = await response.json() as Record<string, unknown>;
+    if (data && !Array.isArray(data) && typeof data === 'object' && STAT_KEYS.every((key) => typeof data[key] === 'number')) {
+      const counts: Partial<Record<StatKey, number>> = {};
+      for (const key of STAT_KEYS) {
+        counts[key] = Number(data[key]);
+      }
+      return { counts, failedKeys: [] as StatKey[] };
+    }
+  } catch {
+    // Fall back to per-resource queries when the aggregated endpoint is unavailable.
+  }
+
   const canModerate = ['administrator', 'editor'].includes(role);
   const endpoints: Record<StatKey, string[]> = {
     posts: ['/posts?per_page=1&status=all'],

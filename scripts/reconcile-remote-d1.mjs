@@ -304,6 +304,17 @@ const migrationPlan = [
       executeFile(`migrations/${this.id}`);
     },
   },
+  {
+    id: '0014_add_media_cdn_url.sql',
+    description: 'optional media CDN base URL in site_settings',
+    isSatisfied() {
+      return siteSettingsExist(['media_cdn_url']);
+    },
+    reconcile() {
+      console.log(`Applying compatibility migration ${this.id}...`);
+      executeFile(`migrations/${this.id}`);
+    },
+  },
 ];
 
 function main() {

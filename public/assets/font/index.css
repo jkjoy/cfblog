@@ -1,6 +1,4 @@
 @import url('./SFMonoRegular/result.css');
-/* 鸿蒙字体分包 */
+/* 鸿蒙字体分包：仅加载 Regular 与 Bold，减少字体分片请求 */
 @import url('./HarmonyOS_Sans_SC/HarmonyOS_Sans_SC_Regular/result.css');
-@import url('./HarmonyOS_Sans_SC/HarmonyOS_Sans_SC_Medium/result.css');
 @import url('./HarmonyOS_Sans_SC/HarmonyOS_Sans_SC_Bold/result.css');
-@import url('./HarmonyOS_Sans_SC/HarmonyOS_Sans_SC_Black/result.css');

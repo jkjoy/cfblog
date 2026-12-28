@@ -288,6 +288,7 @@ INSERT OR IGNORE INTO site_settings (setting_key, setting_value) VALUES
 ('site_author', 'CFBlog'),
 ('site_theme', 'classic'),
 ('gravatar_base_url', 'https://cn.cravatar.com/avatar'),
+('media_cdn_url', ''),
 ('home_posts_per_page', '15'),
 ('comment_turnstile_enabled', '0'),
 ('comment_turnstile_site_key', ''),

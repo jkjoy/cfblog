@@ -17,6 +17,7 @@ interface UploadedFileLike {
   arrayBuffer(): Promise<ArrayBuffer>;
   name: string;
   size: number;
+  stream?: () => ReadableStream<Uint8Array>;
   type: string;
 }
 
@@ -84,7 +85,7 @@ media.get('/', authMiddleware, async (c) => {
     const totalItems = countResult?.count || 0;
 
     const formattedMedia = result.results.map((m) =>
-      formatMediaResponse(m, baseUrl)
+      formatMediaResponse(m, baseUrl, settings.media_cdn_url)
     );
 
     // Add pagination headers
@@ -117,7 +118,7 @@ media.get('/:id', async (c) => {
       return createWPError('rest_post_invalid_id', 'Invalid media ID.', 404);
     }
 
-    return c.json(formatMediaResponse(mediaItem, baseUrl));
+    return c.json(formatMediaResponse(mediaItem, baseUrl, settings.media_cdn_url));
   } catch (error: any) {
     return createWPError('server_error', error.message, 500);
   }
@@ -171,16 +172,16 @@ media.post('/', authMiddleware, requireRole('administrator', 'editor', 'author')
       );
     }
 
-    // Generate unique filename
+    // Generate unique filename using Web Crypto
     const timestamp = Date.now();
-    const randomStr = Math.random().toString(36).substring(2, 8);
+    const randomStr = crypto.randomUUID().replace(/-/g, '').slice(0, 12);
     const extension = file.name.split('.').pop();
     const filename = `${timestamp}-${randomStr}.${extension}`;
     const r2Key = `uploads/${new Date().getFullYear()}/${String(new Date().getMonth() + 1).padStart(2, '0')}/${filename}`;
 
-    // Upload to R2
-    const fileBuffer = await file.arrayBuffer();
-    await c.env.MEDIA.put(r2Key, fileBuffer, {
+    // Stream upload to R2 when available to avoid buffering up to 10 MB in Worker memory
+    const payload = typeof file.stream === 'function' ? file.stream() : await file.arrayBuffer();
+    await c.env.MEDIA.put(r2Key, payload, {
       httpMetadata: {
         contentType: file.type
       }
@@ -236,7 +237,7 @@ media.post('/', authMiddleware, requireRole('administrator', 'editor', 'author')
       .bind(mediaId)
       .first<Media>();
 
-    return c.json(formatMediaResponse(createdMedia!, baseUrl), 201);
+    return c.json(formatMediaResponse(createdMedia!, baseUrl, settings.media_cdn_url), 201);
   } catch (error: any) {
     return createWPError('server_error', error.message, 500);
   }
@@ -302,7 +303,7 @@ media.put('/:id', authMiddleware, async (c) => {
 
     // If no fields to update, return current media
     if (updates.length === 0) {
-      return c.json(formatMediaResponse(existingMedia, baseUrl));
+      return c.json(formatMediaResponse(existingMedia, baseUrl, settings.media_cdn_url));
     }
 
     const updateQuery = `UPDATE media SET ${updates.join(', ')} WHERE id = ?`;
@@ -319,7 +320,7 @@ media.put('/:id', authMiddleware, async (c) => {
       return createWPError('rest_post_invalid_id', 'Invalid media ID.', 404);
     }
 
-    return c.json(formatMediaResponse(updatedMedia, baseUrl));
+    return c.json(formatMediaResponse(updatedMedia, baseUrl, settings.media_cdn_url));
   } catch (error: any) {
     return createWPError('server_error', error.message, 500);
   }
@@ -364,7 +365,7 @@ media.delete('/:id', authMiddleware, async (c) => {
       // Delete from database
       await c.env.DB.prepare('DELETE FROM media WHERE id = ?').bind(id).run();
 
-      return c.json({ deleted: true, previous: formatMediaResponse(mediaItem, baseUrl) });
+      return c.json({ deleted: true, previous: formatMediaResponse(mediaItem, baseUrl, settings.media_cdn_url) });
     } else {
       return createWPError(
         'rest_trash_not_supported',
@@ -382,7 +383,9 @@ media.get('/uploads/*', async (c) => {
   try {
     const path = c.req.path.replace('/wp-json/wp/v2/media/', '');
 
-    const object = await c.env.MEDIA.get(path);
+    const object = await c.env.MEDIA.get(path, {
+      onlyIf: c.req.raw.headers,
+    });
 
     if (!object) {
       return createWPError('not_found', 'File not found.', 404);
@@ -390,8 +393,14 @@ media.get('/uploads/*', async (c) => {
 
     const headers = new Headers();
     object.writeHttpMetadata(headers);
-    headers.set('etag', object.httpEtag);
-    headers.set('cache-control', 'public, max-age=31536000');
+    if (object.httpEtag) {
+      headers.set('etag', object.httpEtag);
+    }
+    headers.set('cache-control', 'public, max-age=31536000, immutable');
+
+    if (!('body' in object) || !object.body) {
+      return new Response(null, { status: 304, headers });
+    }
 
     return new Response(object.body, {
       headers

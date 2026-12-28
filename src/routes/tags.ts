@@ -115,12 +115,15 @@ tags.get('/', async (c) => {
     );
 
     // Add pagination headers
-    const headers = buildPaginationHeaders(
-      page,
-      perPage,
-      totalItems,
-      `${baseUrl}/wp-json/wp/v2/tags`
-    );
+    const headers: Record<string, string> = {
+      ...buildPaginationHeaders(
+        page,
+        perPage,
+        totalItems,
+        `${baseUrl}/wp-json/wp/v2/tags`
+      ),
+      'Cache-Control': 'public, max-age=60, s-maxage=300, stale-while-revalidate=600',
+    };
 
     return c.json(formattedTags, 200, headers);
   } catch (error: any) {

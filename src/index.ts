@@ -1,8 +1,9 @@
 import { Hono } from 'hono';
 import type { Context } from 'hono';
 import { cors } from 'hono/cors';
-import type { AppEnv } from './types';
-import { getSiteSettings } from './utils';
+import type { AppEnv, JWTPayload } from './types';
+import { authMiddleware } from './auth';
+import { createWPError, getSiteSettings, isEditorRole, normalizeMediaCdnUrl } from './utils';
 import posts from './routes/posts';
 import categories from './routes/categories';
 import tags from './routes/tags';
@@ -16,7 +17,12 @@ import settings from './routes/settings';
 import moments from './routes/moments';
 import imports from './routes/import';
 import { registerPublicSiteRoutes, renderPublicHome } from './public-site';
-import { bumpPublicCacheVersion } from './public-site/cache';
+import {
+  buildEdgeCacheRequest,
+  bumpPublicCacheVersion,
+  matchEdgeCache,
+  putEdgeCache,
+} from './public-site/cache';
 
 const app = new Hono<AppEnv>();
 
@@ -38,7 +44,7 @@ app.use('*', async (c, next) => {
       'Content-Security-Policy',
       "default-src 'self'; base-uri 'self'; connect-src 'self'; font-src 'self' data:; " +
       "form-action 'self'; frame-ancestors 'none'; frame-src 'self'; img-src 'self' data: https:; " +
-      "object-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'"
+      "media-src 'self' https:; object-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'"
     );
   }
 });
@@ -162,9 +168,12 @@ async function renderApiIndex(c: Context<AppEnv>) {
       },
       '/wp-json/wp/v2/settings': {
         methods: ['GET', 'PUT']
+      },
+      '/wp-json/wp/v2/stats': {
+        methods: ['GET']
       }
     }
-  });
+  }, 200, { 'Cache-Control': 'public, max-age=300, s-maxage=600' });
 }
 
 // WordPress REST API root with trailing slash (alias)
@@ -205,9 +214,61 @@ app.get('/wp-json/wp/v2', (c) => {
       '/wp/v2/import': {
         namespace: 'wp/v2',
         methods: ['GET', 'POST']
+      },
+      '/wp/v2/stats': {
+        namespace: 'wp/v2',
+        methods: ['GET']
       }
     }
-  });
+  }, 200, { 'Cache-Control': 'public, max-age=300, s-maxage=600' });
+});
+
+// Aggregated dashboard stats endpoint (replaces 10 concurrent admin API calls)
+app.get('/wp-json/wp/v2/stats', authMiddleware, async (c) => {
+  try {
+    const user = c.get('user') as JWTPayload;
+    const isEditor = isEditorRole(user);
+
+    const row = isEditor
+      ? await c.env.DB.prepare(`
+          SELECT
+            (SELECT COUNT(*) FROM posts WHERE post_type = 'post') AS posts,
+            (SELECT COUNT(*) FROM posts WHERE post_type = 'page') AS pages,
+            (SELECT COUNT(*) FROM comments) + (SELECT COUNT(*) FROM moment_comments) AS comments,
+            (SELECT COUNT(*) FROM categories) AS categories,
+            (SELECT COUNT(*) FROM tags) AS tags,
+            (SELECT COUNT(*) FROM media) AS media,
+            (SELECT COUNT(*) FROM links) AS links,
+            (SELECT COUNT(*) FROM users WHERE status = 'active') AS users,
+            (SELECT COUNT(*) FROM moments) AS moments
+        `).first<Record<string, number>>()
+      : await c.env.DB.prepare(`
+          SELECT
+            (SELECT COUNT(*) FROM posts WHERE post_type = 'post' AND author_id = ?) AS posts,
+            (SELECT COUNT(*) FROM posts WHERE post_type = 'page' AND author_id = ?) AS pages,
+            (SELECT COUNT(*) FROM comments WHERE status = 'approved') AS comments,
+            (SELECT COUNT(*) FROM categories) AS categories,
+            (SELECT COUNT(*) FROM tags) AS tags,
+            (SELECT COUNT(*) FROM media) AS media,
+            (SELECT COUNT(*) FROM links WHERE visible = 'yes') AS links,
+            (SELECT COUNT(*) FROM users WHERE status = 'active') AS users,
+            (SELECT COUNT(*) FROM moments WHERE author_id = ?) AS moments
+        `).bind(user.userId, user.userId, user.userId).first<Record<string, number>>();
+
+    return c.json({
+      posts: Number(row?.posts || 0),
+      pages: Number(row?.pages || 0),
+      comments: Number(row?.comments || 0),
+      categories: Number(row?.categories || 0),
+      tags: Number(row?.tags || 0),
+      media: Number(row?.media || 0),
+      links: Number(row?.links || 0),
+      users: Number(row?.users || 0),
+      moments: Number(row?.moments || 0),
+    }, 200, { 'Cache-Control': 'private, no-store' });
+  } catch (error: any) {
+    return createWPError('server_error', error.message, 500);
+  }
 });
 
 // Mount routes
@@ -224,31 +285,79 @@ app.route('/wp-json/wp/v2/import', imports);
 app.route('/wp-json/wp/v2/settings', settings);
 app.route('/wp-json/wp/v2/moments', moments);
 
-// Serve media files from R2
+// Serve media files from R2 with CDN redirect (when configured) or edge cache + ETag/304
 app.get('/media/*', async (c) => {
   try {
-    // Extract the R2 key from the URL path
-    // URL format: /media/uploads/2025/10/filename.jpg
-    const path = c.req.path.replace('/media/', '');
-
-    // Get the file from R2
-    const object = await c.env.MEDIA.get(path);
-
-    if (!object) {
+    const path = c.req.path.replace(/^\/media\//, '');
+    if (!path) {
       return c.text('File not found', 404);
     }
 
-    // Get the content type from R2 metadata
-    const contentType = object.httpMetadata?.contentType || 'application/octet-stream';
-
-    // Return the file with appropriate headers
-    return new Response(object.body, {
-      headers: {
-        'Content-Type': contentType,
-        'Cache-Control': 'public, max-age=31536000', // Cache for 1 year
-        'Access-Control-Allow-Origin': '*'
+    if (c.env.DB) {
+      const settings = await getSiteSettings(c.env);
+      const cdnBase = normalizeMediaCdnUrl(settings.media_cdn_url);
+      if (cdnBase) {
+        const requestOrigin = new URL(c.req.url).origin;
+        const cdnOrigin = new URL(cdnBase).origin;
+        if (cdnOrigin !== requestOrigin) {
+          return new Response(null, {
+            status: 301,
+            headers: {
+              Location: `${cdnBase}/${path}`,
+              'Cache-Control': 'public, max-age=86400',
+              'Access-Control-Allow-Origin': '*',
+            },
+          });
+        }
       }
+    }
+
+    const cacheRequest = buildEdgeCacheRequest(c.req.url);
+    const cached = await matchEdgeCache(cacheRequest);
+    if (cached) {
+      const ifNoneMatch = c.req.header('if-none-match');
+      const cachedEtag = cached.headers.get('etag');
+      if (ifNoneMatch && cachedEtag && (ifNoneMatch === cachedEtag || ifNoneMatch === `W/${cachedEtag}`)) {
+        return new Response(null, {
+          status: 304,
+          headers: {
+            ETag: cachedEtag,
+            'Cache-Control': 'public, max-age=31536000, immutable',
+            'Access-Control-Allow-Origin': '*',
+          },
+        });
+      }
+      return cached;
+    }
+
+    const object = await c.env.MEDIA.get(path, {
+      onlyIf: c.req.raw.headers,
     });
+
+    if (!object) {
+      return c.text('File not found', 404, {
+        'Cache-Control': 'public, max-age=60',
+      });
+    }
+
+    const headers = new Headers();
+    object.writeHttpMetadata(headers);
+    if (!headers.has('Content-Type')) {
+      headers.set('Content-Type', object.httpMetadata?.contentType || 'application/octet-stream');
+    }
+    if (object.httpEtag) {
+      headers.set('ETag', object.httpEtag);
+    }
+    headers.set('Cache-Control', 'public, max-age=31536000, immutable');
+    headers.set('Access-Control-Allow-Origin', '*');
+
+    if (!('body' in object) || !object.body) {
+      return new Response(null, { status: 304, headers });
+    }
+
+    const response = new Response(object.body, { status: 200, headers });
+    putEdgeCache(c, cacheRequest, response);
+    return response;
   } catch (error) {
     console.error('Error serving media file:', error);
     return c.text('Internal server error', 500);

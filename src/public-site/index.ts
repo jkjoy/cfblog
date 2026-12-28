@@ -4,14 +4,30 @@ import { marked } from 'marked';
 import sanitizeHtml from 'sanitize-html';
 import type { AppEnv, Env } from '../types';
 import { getPublicCommentProtectionSettings } from '../comment-security';
-import { buildGravatarUrl, getSiteSettings, md5, normalizeBaseUrl } from '../utils';
-import { PUBLIC_SITE_CSS, PUBLIC_SITE_JS } from './assets';
 import {
+  buildGravatarUrl,
+  getSiteSettings,
+  md5,
+  normalizeBaseUrl,
+  normalizeMediaCdnUrl,
+  rewriteHtmlMediaUrls,
+  rewriteMediaUrl,
+} from '../utils';
+import {
+  buildEdgeCacheRequest,
   buildPublicCacheKey,
   getCachedJson,
+  getPublicCacheVersion,
+  matchEdgeCache,
+  PUBLIC_ASSET_VERSION,
   PUBLIC_COMMON_CACHE_TTL_SECONDS,
+  PUBLIC_FEED_CACHE_CONTROL,
+  PUBLIC_HTML_CACHE_CONTROL,
+  PUBLIC_META_CACHE_CONTROL,
   PUBLIC_RSS_CACHE_TTL_SECONDS,
   PUBLIC_SITEMAP_CACHE_TTL_SECONDS,
+  putEdgeCache,
+  runInBackground,
 } from './cache';
 
 marked.use({
@@ -39,6 +55,7 @@ interface SiteMeta {
   icp: string;
   keywords: string;
   logoUrl: string;
+  mediaCdnUrl: string;
   noticeHtml: string;
   socialLinks: SocialLink[];
   theme: SiteTheme;
@@ -206,6 +223,7 @@ interface RawPostRow {
   author_id: number;
   comment_count: number | null;
   content: string | null;
+  content_length?: number | null;
   created_at: string;
   excerpt: string | null;
   featured_image_url: string | null;
@@ -277,24 +295,106 @@ const RESERVED_NAV_SLUGS = new Set([
 ]);
 
 const RSS_FEED_LIMIT = 50;
-// Bump when PUBLIC_SITE_CSS or PUBLIC_SITE_JS changes so browsers refetch them.
-const PUBLIC_ASSET_VERSION = 'v4';
+const MAX_CACHED_LIST_PAGE = 5;
+const BOT_USER_AGENT_PATTERN =
+  /bot|crawl|spider|slurp|bingpreview|facebookexternalhit|whatsapp|telegrambot|twitterbot|linkedinbot|discordbot|headless|lighthouse|pingdom|uptimerobot|curl|wget|python-requests|go-http-client|scrapy|bytespider|gptbot|claudebot|ccbot|semrush|ahrefs|mj12bot|dotbot|yandex/i;
+
+const POST_CARD_SELECT_COLUMNS = `
+  p.id, p.title, p.excerpt, p.slug, p.post_type, p.author_id,
+  p.featured_image_url, p.comment_count, p.view_count, p.sticky,
+  p.created_at, p.updated_at, p.published_at,
+  CASE WHEN TRIM(COALESCE(p.excerpt, '')) != '' THEN '' ELSE SUBSTR(COALESCE(p.content, ''), 1, 600) END AS content,
+  LENGTH(COALESCE(p.content, '')) AS content_length,
+  u.display_name AS author_display_name, u.username AS author_username,
+  u.avatar_url AS author_avatar_url, u.bio AS author_bio
+`;
+
+const ARCHIVE_POST_SELECT_COLUMNS = `
+  p.id, p.title, '' AS excerpt, p.slug, p.post_type, p.author_id,
+  NULL AS featured_image_url, 0 AS comment_count, 0 AS view_count, p.sticky,
+  p.created_at, p.updated_at, p.published_at,
+  '' AS content, 0 AS content_length,
+  NULL AS author_display_name, NULL AS author_username,
+  NULL AS author_avatar_url, NULL AS author_bio
+`;
+
+function isBotUserAgent(userAgent?: string | null): boolean {
+  if (!userAgent) {
+    return false;
+  }
+  return BOT_USER_AGENT_PATTERN.test(userAgent);
+}
+
+function canUseEdgeCache(c: AppContext): boolean {
+  if (c.req.method !== 'GET') {
+    return false;
+  }
+  if (c.req.header('authorization')) {
+    return false;
+  }
+  const cookie = c.req.header('cookie') || '';
+  if (/(?:^|;\s*)auth_token=/.test(cookie)) {
+    return false;
+  }
+  return true;
+}
+
+function withCacheControl(response: Response, cacheControl: string): Response {
+  const headers = new Headers(response.headers);
+  headers.set('Cache-Control', cacheControl);
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+async function serveCachedPublicResponse(
+  c: AppContext,
+  options: {
+    allowedQueryParams?: readonly string[];
+    cacheControl?: string;
+    cacheable?: boolean;
+    variantSuffix?: string;
+  },
+  renderer: () => Promise<Response>,
+): Promise<Response> {
+  const cacheable = options.cacheable !== false && canUseEdgeCache(c);
+  if (!cacheable) {
+    const response = await renderer();
+    return withCacheControl(response, 'private, no-store');
+  }
+
+  const version = await getPublicCacheVersion(c.env);
+  const cacheRequest = buildEdgeCacheRequest(
+    c.req.url,
+    options.allowedQueryParams || [],
+    version,
+    options.variantSuffix || '',
+  );
+  const cached = await matchEdgeCache(cacheRequest);
+  if (cached) {
+    return cached;
+  }
+
+  const response = await renderer();
+  if (response.status === 200) {
+    const finalResponse = withCacheControl(
+      response,
+      options.cacheControl || PUBLIC_HTML_CACHE_CONTROL,
+    );
+    putEdgeCache(c, cacheRequest, finalResponse);
+    return finalResponse;
+  }
+
+  if (response.status === 404) {
+    return withCacheControl(response, 'public, max-age=60');
+  }
+
+  return response;
+}
 
 export function registerPublicSiteRoutes(app: AppRouter): void {
-  app.get('/_cfblog/style.css', (c) => {
-    return c.text(PUBLIC_SITE_CSS, 200, {
-      'Cache-Control': 'public, max-age=3600',
-      'Content-Type': 'text/css; charset=utf-8',
-    });
-  });
-
-  app.get('/_cfblog/app.js', (c) => {
-    return c.text(PUBLIC_SITE_JS, 200, {
-      'Cache-Control': 'public, max-age=3600',
-      'Content-Type': 'application/javascript; charset=utf-8',
-    });
-  });
-
   app.get('/robots.txt', serveRobotsTxt);
   app.get('/rss.xml', renderRssFeed);
   app.get('/sitemap.xml', serveSitemapXml);
@@ -313,316 +413,375 @@ export function registerPublicSiteRoutes(app: AppRouter): void {
 export async function renderPublicHome(c: AppContext): Promise<Response> {
   const page = getPageNumber(c.req.query('page'));
   const keyword = normalizeQuery(c.req.query('q'));
-  const common = await getCommonSiteData(c.env, c.req.url);
-  const listOptions = {
-    page,
-    perPage: common.site.homePostsPerPage,
-    search: keyword || undefined,
-  };
-  const listData = keyword
-    ? await getPostList(c.env, common.site, listOptions)
-    : await getCachedPostList(c.env, c.req.url, common.site, listOptions);
 
-  const mainHtml = renderArticleGridPage({
-    description: keyword ? `共找到 ${listData.pagination.totalItems} 篇匹配文章。` : undefined,
-    emptyText: keyword ? '没有找到匹配的文章。' : '还没有已发布的文章。',
-    pagination: listData.pagination,
-    path: keyword ? '/archives' : '/',
-    posts: listData.items,
-    query: keyword ? { q: keyword } : undefined,
-    title: keyword ? `搜索：${keyword}` : page > 1 ? `第 ${page} 页文章` : '',
-  });
+  return serveCachedPublicResponse(
+    c,
+    {
+      allowedQueryParams: ['page'],
+      cacheable: !keyword && page <= MAX_CACHED_LIST_PAGE,
+    },
+    async () => {
+      const common = await getCommonSiteData(c.env, c.req.url);
+      const listOptions = {
+        page,
+        perPage: common.site.homePostsPerPage,
+        search: keyword || undefined,
+      };
+      const listData = keyword
+        ? await getPostList(c.env, common.site, listOptions)
+        : await getCachedPostList(c.env, c.req.url, common.site, listOptions);
 
-  return c.html(
-    renderLayout({
-      activePath: '/',
-      canonicalPath: buildCanonicalPath('/', page, keyword ? { q: keyword } : undefined),
-      common,
-      description: keyword
-        ? `与 “${keyword}” 相关的文章归档。`
-        : common.site.description,
-      hero: renderHero({
-        common,
-        description: keyword
-          ? `搜索 “${keyword}” 的结果会直接由当前 Worker 渲染。`
-          : common.site.description,
-        kicker: keyword ? 'Search' : 'Home',
-        title: keyword ? `搜索：${keyword}` : common.site.title,
-      }),
-      main: mainHtml,
-      title: keyword ? `${keyword} - ${common.site.title}` : common.site.title,
-    }),
+      const mainHtml = renderArticleGridPage({
+        description: keyword ? `共找到 ${listData.pagination.totalItems} 篇匹配文章。` : undefined,
+        emptyText: keyword ? '没有找到匹配的文章。' : '还没有已发布的文章。',
+        pagination: listData.pagination,
+        path: keyword ? '/archives' : '/',
+        posts: listData.items,
+        query: keyword ? { q: keyword } : undefined,
+        title: keyword ? `搜索：${keyword}` : page > 1 ? `第 ${page} 页文章` : '',
+      });
+
+      return c.html(
+        renderLayout({
+          activePath: '/',
+          canonicalPath: buildCanonicalPath('/', page, keyword ? { q: keyword } : undefined),
+          common,
+          description: keyword
+            ? `与 “${keyword}” 相关的文章归档。`
+            : common.site.description,
+          hero: renderHero({
+            common,
+            description: keyword
+              ? `搜索 “${keyword}” 的结果会直接由当前 Worker 渲染。`
+              : common.site.description,
+            kicker: keyword ? 'Search' : 'Home',
+            title: keyword ? `搜索：${keyword}` : common.site.title,
+          }),
+          main: mainHtml,
+          title: keyword ? `${keyword} - ${common.site.title}` : common.site.title,
+        }),
+      );
+    },
   );
 }
 
 async function renderRssFeed(c: AppContext): Promise<Response> {
-  const site = await getCachedSiteMeta(c.env, c.req.url);
-  const items = await getCachedJson(
-    c.env,
-    buildPublicCacheKey(c.req.url, 'rss-items'),
-    PUBLIC_RSS_CACHE_TTL_SECONDS,
-    () => getRssFeedItems(c.env, site, RSS_FEED_LIMIT),
-  );
   const view = normalizeQuery(c.req.query('view')).toLowerCase();
-  const headers = {
-    'Cache-Control': 'public, max-age=900',
-    Vary: 'Accept',
-  };
+  const wantsHtml = view !== 'xml' && requestPrefersHtml(c.req.header('accept'));
 
-  if (view !== 'xml' && requestPrefersHtml(c.req.header('accept'))) {
-    return c.html(renderRssPreviewPage(site, items), 200, headers);
-  }
+  return serveCachedPublicResponse(
+    c,
+    {
+      allowedQueryParams: ['view'],
+      cacheControl: PUBLIC_FEED_CACHE_CONTROL,
+      variantSuffix: wantsHtml ? 'html' : 'xml',
+    },
+    async () => {
+      const site = await getCachedSiteMeta(c.env, c.req.url);
+      const items = await getCachedJson(
+        c.env,
+        buildPublicCacheKey(c.req.url, 'rss-items'),
+        PUBLIC_RSS_CACHE_TTL_SECONDS,
+        () => getRssFeedItems(c.env, site, RSS_FEED_LIMIT),
+      );
+      const headers = {
+        'Cache-Control': PUBLIC_FEED_CACHE_CONTROL,
+        Vary: 'Accept',
+      };
 
-  return c.body(renderRssXml(site, items), 200, {
-    ...headers,
-    'Content-Type': 'application/rss+xml; charset=utf-8',
-  });
+      if (wantsHtml) {
+        return c.html(renderRssPreviewPage(site, items), 200, headers);
+      }
+
+      return c.body(renderRssXml(site, items), 200, {
+        ...headers,
+        'Content-Type': 'application/rss+xml; charset=utf-8',
+      });
+    },
+  );
 }
 
 async function serveRobotsTxt(c: AppContext): Promise<Response> {
-  const site = await getCachedSiteMeta(c.env, c.req.url);
-  return c.body(renderRobotsTxt(site), 200, {
-    'Cache-Control': 'public, max-age=3600',
-    'Content-Type': 'text/plain; charset=utf-8',
-  });
+  return serveCachedPublicResponse(
+    c,
+    { cacheControl: PUBLIC_META_CACHE_CONTROL },
+    async () => {
+      const site = await getCachedSiteMeta(c.env, c.req.url);
+      return c.body(renderRobotsTxt(site), 200, {
+        'Cache-Control': PUBLIC_META_CACHE_CONTROL,
+        'Content-Type': 'text/plain; charset=utf-8',
+      });
+    },
+  );
 }
 
 async function serveSitemapXml(c: AppContext): Promise<Response> {
-  const site = await getCachedSiteMeta(c.env, c.req.url);
-  const entries = await getCachedJson(
-    c.env,
-    buildPublicCacheKey(c.req.url, 'sitemap-entries'),
-    PUBLIC_SITEMAP_CACHE_TTL_SECONDS,
-    () => getSitemapEntries(c.env),
+  return serveCachedPublicResponse(
+    c,
+    { cacheControl: PUBLIC_META_CACHE_CONTROL },
+    async () => {
+      const site = await getCachedSiteMeta(c.env, c.req.url);
+      const entries = await getCachedJson(
+        c.env,
+        buildPublicCacheKey(c.req.url, 'sitemap-entries'),
+        PUBLIC_SITEMAP_CACHE_TTL_SECONDS,
+        () => getSitemapEntries(c.env),
+      );
+      return c.body(renderSitemapXml(site, entries), 200, {
+        'Cache-Control': PUBLIC_META_CACHE_CONTROL,
+        'Content-Type': 'application/xml; charset=utf-8',
+      });
+    },
   );
-  return c.body(renderSitemapXml(site, entries), 200, {
-    'Cache-Control': 'public, max-age=3600',
-    'Content-Type': 'application/xml; charset=utf-8',
-  });
 }
 
 async function renderArchivePage(c: AppContext): Promise<Response> {
   const page = getPageNumber(c.req.query('page'));
   const keyword = normalizeQuery(c.req.query('q'));
-  const common = await getCommonSiteData(c.env, c.req.url);
 
-  if (keyword) {
-    const listData = await getPostList(c.env, common.site, {
-      page,
-      perPage: common.site.homePostsPerPage,
-      search: keyword || undefined,
-    });
+  return serveCachedPublicResponse(
+    c,
+    { cacheable: !keyword },
+    async () => {
+      const common = await getCommonSiteData(c.env, c.req.url);
 
-    return c.html(
-      renderLayout({
-        activePath: '/archives',
-        canonicalPath: buildCanonicalPath('/archives', page, { q: keyword }),
-        common,
-        description: `搜索 “${keyword}” 的文章归档。`,
-        hero: renderHero({
+      if (keyword) {
+        const listData = await getPostList(c.env, common.site, {
+          page,
+          perPage: common.site.homePostsPerPage,
+          search: keyword || undefined,
+        });
+
+        return c.html(
+          renderLayout({
+            activePath: '/archives',
+            canonicalPath: buildCanonicalPath('/archives', page, { q: keyword }),
+            common,
+            description: `搜索 “${keyword}” 的文章归档。`,
+            hero: renderHero({
+              common,
+              description: `当前共找到 ${listData.pagination.totalItems} 篇匹配文章。`,
+              kicker: 'Search',
+              title: `搜索：${keyword}`,
+            }),
+            main: renderArticleGridPage({
+              description: `共找到 ${listData.pagination.totalItems} 篇匹配文章。`,
+              emptyText: '没有找到匹配文章。',
+              pagination: listData.pagination,
+              path: '/archives',
+              posts: listData.items,
+              query: { q: keyword },
+              title: `搜索：${keyword}`,
+            }),
+            title: `搜索：${keyword} - ${common.site.title}`,
+          }),
+        );
+      }
+
+      const posts = await getCachedArchivePosts(c.env, c.req.url, common.site, {});
+
+      return c.html(
+        renderLayout({
+          activePath: '/archives',
+          canonicalPath: '/archives',
           common,
-          description: `当前共找到 ${listData.pagination.totalItems} 篇匹配文章。`,
-          kicker: 'Search',
-          title: `搜索：${keyword}`,
+          description: `${common.site.title} 的完整公开文章归档。`,
+          hero: renderHero({
+            common,
+            description: '按时间线浏览整个站点的公开文章。',
+            kicker: 'Archive',
+            title: '归档',
+          }),
+          main: `
+            <section class="vh-page">
+              ${renderPageHeader('文章归档', `共收录 ${posts.length} 篇公开文章。`)}
+              ${renderArchiveTimeline(posts, '还没有可浏览的文章。')}
+            </section>
+          `,
+          title: `文章归档 - ${common.site.title}`,
         }),
-        main: renderArticleGridPage({
-          description: `共找到 ${listData.pagination.totalItems} 篇匹配文章。`,
-          emptyText: '没有找到匹配文章。',
-          pagination: listData.pagination,
-          path: '/archives',
-          posts: listData.items,
-          query: { q: keyword },
-          title: `搜索：${keyword}`,
-        }),
-        title: `搜索：${keyword} - ${common.site.title}`,
-      }),
-    );
-  }
-
-  const posts = await getCachedArchivePosts(c.env, c.req.url, common.site, {});
-
-  return c.html(
-    renderLayout({
-      activePath: '/archives',
-      canonicalPath: '/archives',
-      common,
-      description: `${common.site.title} 的完整公开文章归档。`,
-      hero: renderHero({
-        common,
-        description: '按时间线浏览整个站点的公开文章。',
-        kicker: 'Archive',
-        title: '归档',
-      }),
-      main: `
-        <section class="vh-page">
-          ${renderPageHeader('文章归档', `共收录 ${posts.length} 篇公开文章。`)}
-          ${renderArchiveTimeline(posts, '还没有可浏览的文章。')}
-        </section>
-      `,
-      title: `文章归档 - ${common.site.title}`,
-    }),
+      );
+    },
   );
 }
 
 async function renderCategoryPage(c: AppContext): Promise<Response> {
   const slug = c.req.param('slug') || '';
-  const common = await getCommonSiteData(c.env, c.req.url);
-  const category = await getCachedCategoryBySlug(c.env, c.req.url, slug);
 
-  if (!category) {
-    return c.html(renderNotFoundPage(common, '这个分类不存在或尚未公开。'), 404);
-  }
+  return serveCachedPublicResponse(c, {}, async () => {
+    const common = await getCommonSiteData(c.env, c.req.url);
+    const category = await getCachedCategoryBySlug(c.env, c.req.url, slug);
 
-  const posts = await getCachedArchivePosts(c.env, c.req.url, common.site, {
-    categorySlug: slug,
-  });
+    if (!category) {
+      return c.html(renderNotFoundPage(common, '这个分类不存在或尚未公开。'), 404);
+    }
 
-  return c.html(
-    renderLayout({
-      activePath: '/archives',
-      canonicalPath: `/categories/${slug}`,
-      common,
-      description: category.description || `${category.name} 分类下的公开文章。`,
-      hero: renderHero({
+    const posts = await getCachedArchivePosts(c.env, c.req.url, common.site, {
+      categorySlug: slug,
+    });
+
+    return c.html(
+      renderLayout({
+        activePath: '/archives',
+        canonicalPath: `/categories/${slug}`,
         common,
-        description:
-          category.description ||
-          `当前分类收录 ${category.count} 篇文章。`,
-        kicker: 'Category',
-        title: category.name,
+        description: category.description || `${category.name} 分类下的公开文章。`,
+        hero: renderHero({
+          common,
+          description:
+            category.description ||
+            `当前分类收录 ${category.count} 篇文章。`,
+          kicker: 'Category',
+          title: category.name,
+        }),
+        main: `
+          <section class="vh-page">
+            ${renderPageHeader(`${category.name}`, category.description || `${posts.length} 篇内容归于这个分类。`)}
+            ${renderArchiveTimeline(posts, '这个分类下暂时没有公开文章。')}
+          </section>
+        `,
+        title: `${category.name} - ${common.site.title}`,
       }),
-      main: `
-        <section class="vh-page">
-          ${renderPageHeader(`${category.name}`, category.description || `${posts.length} 篇内容归于这个分类。`)}
-          ${renderArchiveTimeline(posts, '这个分类下暂时没有公开文章。')}
-        </section>
-      `,
-      title: `${category.name} - ${common.site.title}`,
-    }),
-  );
+    );
+  });
 }
 
 async function renderTagPage(c: AppContext): Promise<Response> {
   const slug = c.req.param('slug') || '';
-  const common = await getCommonSiteData(c.env, c.req.url);
-  const tag = await getCachedTagBySlug(c.env, c.req.url, slug);
 
-  if (!tag) {
-    return c.html(renderNotFoundPage(common, '这个标签不存在或尚未公开。'), 404);
-  }
+  return serveCachedPublicResponse(c, {}, async () => {
+    const common = await getCommonSiteData(c.env, c.req.url);
+    const tag = await getCachedTagBySlug(c.env, c.req.url, slug);
 
-  const posts = await getCachedArchivePosts(c.env, c.req.url, common.site, {
-    tagSlug: slug,
-  });
+    if (!tag) {
+      return c.html(renderNotFoundPage(common, '这个标签不存在或尚未公开。'), 404);
+    }
 
-  return c.html(
-    renderLayout({
-      activePath: '/archives',
-      canonicalPath: `/tag/${slug}`,
-      common,
-      description: tag.description || `标签 ${tag.name} 下的公开文章。`,
-      hero: renderHero({
+    const posts = await getCachedArchivePosts(c.env, c.req.url, common.site, {
+      tagSlug: slug,
+    });
+
+    return c.html(
+      renderLayout({
+        activePath: '/archives',
+        canonicalPath: `/tag/${slug}`,
         common,
-        description:
-          tag.description ||
-          `当前标签累计关联 ${tag.count} 篇文章。`,
-        kicker: 'Tag',
-        title: `# ${tag.name}`,
+        description: tag.description || `标签 ${tag.name} 下的公开文章。`,
+        hero: renderHero({
+          common,
+          description:
+            tag.description ||
+            `当前标签累计关联 ${tag.count} 篇文章。`,
+          kicker: 'Tag',
+          title: `# ${tag.name}`,
+        }),
+        main: `
+          <section class="vh-page">
+            ${renderPageHeader(`# ${tag.name}`, tag.description || `${posts.length} 篇内容带有这个标签。`)}
+            ${renderArchiveTimeline(posts, '这个标签下暂时没有公开文章。')}
+          </section>
+        `,
+        title: `#${tag.name} - ${common.site.title}`,
       }),
-      main: `
-        <section class="vh-page">
-          ${renderPageHeader(`# ${tag.name}`, tag.description || `${posts.length} 篇内容带有这个标签。`)}
-          ${renderArchiveTimeline(posts, '这个标签下暂时没有公开文章。')}
-        </section>
-      `,
-      title: `#${tag.name} - ${common.site.title}`,
-    }),
-  );
+    );
+  });
 }
 
 async function renderLinksPage(c: AppContext): Promise<Response> {
-  const common = await getCommonSiteData(c.env, c.req.url);
-  const groups = await getCachedJson(
-    c.env,
-    buildPublicCacheKey(c.req.url, 'link-groups'),
-    PUBLIC_COMMON_CACHE_TTL_SECONDS,
-    () => getLinkGroups(c.env),
-  );
-  const items = groups.flatMap((group) =>
-    group.items.map((item) => ({
-      ...item,
-      description: item.description || group.description || item.categoryName,
-    })),
-  );
+  return serveCachedPublicResponse(c, {}, async () => {
+    const common = await getCommonSiteData(c.env, c.req.url);
+    const groups = await getCachedJson(
+      c.env,
+      buildPublicCacheKey(c.req.url, 'link-groups'),
+      PUBLIC_COMMON_CACHE_TTL_SECONDS,
+      () => getLinkGroups(c.env, common.site.mediaCdnUrl),
+    );
+    const items = groups.flatMap((group) =>
+      group.items.map((item) => ({
+        ...item,
+        description: item.description || group.description || item.categoryName,
+      })),
+    );
 
-  return c.html(
-    renderLayout({
-      activePath: '/links',
-      canonicalPath: '/links',
-      common,
-      description: `友链与推荐站点列表，全部由 ${common.site.title} 当前 Worker 渲染。`,
-      hero: renderHero({
+    return c.html(
+      renderLayout({
+        activePath: '/links',
+        canonicalPath: '/links',
         common,
-        description: '这里展示公开友链和站点收藏。',
-        kicker: 'Links',
-        title: '朋友',
+        description: `友链与推荐站点列表，全部由 ${common.site.title} 当前 Worker 渲染。`,
+        hero: renderHero({
+          common,
+          description: '这里展示公开友链和站点收藏。',
+          kicker: 'Links',
+          title: '朋友',
+        }),
+        main: renderToolPage({
+          content: items.length
+            ? items.map((item) => renderLinkItem(item)).join('')
+            : '<section class="vh-page-section"><p>还没有设置公开友链。</p></section>',
+          description: `共 ${items.length} 个站点，分属 ${groups.length} 个分类。`,
+          note:
+            '<section class="vh-node vh-note note-import"><p>排名不分先后。</p></section>',
+          title: '朋友 🤝',
+          type: 'links',
+        }),
+        title: `友链 - ${common.site.title}`,
       }),
-      main: renderToolPage({
-        content: items.length
-          ? items.map((item) => renderLinkItem(item)).join('')
-          : '<section class="vh-page-section"><p>还没有设置公开友链。</p></section>',
-        description: `共 ${items.length} 个站点，分属 ${groups.length} 个分类。`,
-        note:
-          '<section class="vh-node vh-note note-import"><p>排名不分先后。</p></section>',
-        title: '朋友 🤝',
-        type: 'links',
-      }),
-      title: `友链 - ${common.site.title}`,
-    }),
-  );
+    );
+  });
 }
 
 async function renderMomentsPage(c: AppContext): Promise<Response> {
   const page = getPageNumber(c.req.query('page'));
-  const common = await getCommonSiteData(c.env, c.req.url);
-  const moments = await getMoments(c.env, common.site, page, 10);
 
-  return c.html(
-    renderLayout({
-      activePath: '/talking',
-      canonicalPath: buildCanonicalPath('/talking', page),
-      common,
-      description: `来自 ${common.site.title} 的公开动态流。`,
-      hero: renderHero({
-        common,
-        description: '记录公开的动态、片段和碎碎念。',
-        kicker: 'Talking',
-        title: '动态',
-      }),
-      main: `
-        ${renderToolPage({
-          content: moments.items.length
-            ? moments.items
-                .map((item) =>
-                  renderMomentItem(
-                    item,
-                    common.site.commentTurnstileEnabled
-                      ? common.site.commentTurnstileSiteKey
-                      : '',
-                  ),
-                )
-                .join('')
-            : '<section class="vh-page-section"><p>还没有公开动态。</p></section>',
-          description: `第 ${moments.pagination.page} / ${Math.max(moments.pagination.totalPages, 1)} 页，共 ${moments.pagination.totalItems} 条动态。`,
-          note:
-            '<section class="vh-node vh-note note-import"><p>分享美好生活。</p></section>',
-          title: '动态 🥫',
-          type: 'talking',
-        })}
-        ${renderInlinePagination('/talking', moments.pagination)}
-      `,
-      title: `动态 - ${common.site.title}`,
-    }),
+  return serveCachedPublicResponse(
+    c,
+    {
+      allowedQueryParams: ['page'],
+      cacheable: page <= MAX_CACHED_LIST_PAGE,
+    },
+    async () => {
+      const common = await getCommonSiteData(c.env, c.req.url);
+      const moments = await getMoments(c.env, common.site, page, 10);
+
+      return c.html(
+        renderLayout({
+          activePath: '/talking',
+          canonicalPath: buildCanonicalPath('/talking', page),
+          common,
+          description: `来自 ${common.site.title} 的公开动态流。`,
+          hero: renderHero({
+            common,
+            description: '记录公开的动态、片段和碎碎念。',
+            kicker: 'Talking',
+            title: '动态',
+          }),
+          main: `
+            ${renderToolPage({
+              content: moments.items.length
+                ? moments.items
+                    .map((item) =>
+                      renderMomentItem(
+                        item,
+                        common.site.commentTurnstileEnabled
+                          ? common.site.commentTurnstileSiteKey
+                          : '',
+                      ),
+                    )
+                    .join('')
+                : '<section class="vh-page-section"><p>还没有公开动态。</p></section>',
+              description: `第 ${moments.pagination.page} / ${Math.max(moments.pagination.totalPages, 1)} 页，共 ${moments.pagination.totalItems} 条动态。`,
+              note:
+                '<section class="vh-node vh-note note-import"><p>分享美好生活。</p></section>',
+              title: '动态 🥫',
+              type: 'talking',
+            })}
+            ${renderInlinePagination('/talking', moments.pagination)}
+          `,
+          title: `动态 - ${common.site.title}`,
+        }),
+      );
+    },
   );
 }
 
@@ -631,14 +790,144 @@ async function renderContentBySlug(c: AppContext): Promise<Response> {
   if (!slug || slug.includes('.')) {
     return c.notFound();
   }
-  const common = await getCommonSiteData(c.env, c.req.url);
-  const detail = await getContentDetailBySlug(c.env, common.site, slug);
 
-  if (!detail) {
-    return c.html(renderNotFoundPage(common, '没有找到对应的文章或页面。'), 404);
-  }
+  return serveCachedPublicResponse(c, {}, async () => {
+    const common = await getCommonSiteData(c.env, c.req.url);
+    const detail = await getContentDetailBySlug(c.env, common.site, slug);
 
-  if (detail.type === 'page') {
+    if (!detail) {
+      return c.html(renderNotFoundPage(common, '没有找到对应的文章或页面。'), 404);
+    }
+
+    if (detail.type === 'page') {
+      return c.html(
+        renderLayout({
+          activePath: `/${detail.slug}`,
+          canonicalPath: `/${detail.slug}`,
+          common,
+          description: detail.description,
+          hero: renderHero({
+            common,
+            description: detail.description,
+            kicker: 'Page',
+            title: detail.title,
+          }),
+          main: `
+            <section class="vh-page vh-animation vh-animation-init">
+              ${renderPageHeader(detail.title, '')}
+              <section class="vh-page-section">
+                ${detail.contentHtml}
+              </section>
+            </section>
+          `,
+          title: `${detail.title} - ${common.site.title}`,
+        }),
+      );
+    }
+
+    if (!isBotUserAgent(c.req.header('user-agent')) && canUseEdgeCache(c)) {
+      runInBackground(
+        c,
+        c.env.DB.prepare(`UPDATE posts SET view_count = view_count + 1 WHERE id = ?`)
+          .bind(detail.id)
+          .run(),
+      );
+    }
+
+    const [comments, related] = await Promise.all([
+      getCommentsForPost(
+        c.env,
+        detail.id,
+        common.site.adminEmail,
+        common.site.gravatarBaseUrl
+      ),
+      getRelatedPosts(c.env, common.site, detail.id, detail.categories.map((item) => item.id)),
+    ]);
+
+    const articleCommentFormId = `post-comment-form-${detail.id}`;
+    const articleMain = `
+      <article class="vh-article-main vh-animation vh-animation-init">
+        <header>
+          <h1>${escapeHtml(detail.title)}</h1>
+          <div class="article-meta">
+            <span class="article-meta-item is-date">
+              ${renderIcon('calendar')}
+              <time datetime="${escapeAttribute(detail.publishedAt)}">${escapeHtml(formatArticleMetaDate(detail.publishedAt))}</time>
+            </span>
+            <span class="article-meta-item is-count">
+              ${renderIcon('pen')}
+              <span>${detail.contentText.length || 1}字</span>
+            </span>
+            <span class="article-meta-item is-reading">
+              ${renderIcon('clock')}
+              <span>${detail.readingMinutes}分钟</span>
+            </span>
+            ${
+              detail.categories[0]
+                ? `<a class="article-meta-item is-category" href="/categories/${encodeURIComponent(detail.categories[0].slug)}">${renderIcon('category')}<span>${escapeHtml(detail.categories[0].name)}</span></a>`
+                : ''
+            }
+          </div>
+        </header>
+        <main>
+          ${detail.contentHtml}
+          <section class="tag-list">
+            ${detail.tags
+              .map(
+                (item) => `
+                  <a href="/tag/${encodeURIComponent(item.slug)}">
+                    ${renderIcon('tag')}
+                    ${escapeHtml(item.name)}
+                  </a>
+                `,
+              )
+              .join('')}
+          </section>
+        </main>
+        <footer>
+          <section class="vh-page">
+            <section class="vh-page-section">
+              <h2>继续阅读</h2>
+              <p>${related.length ? '从同类主题中继续往下读。' : '还没有更多相关文章。'}</p>
+              ${
+                related.length
+                  ? `<div class="vh-related-grid">${related
+                      .map(
+                        (item) => `
+                          <a class="vh-related-item" href="/${encodeURIComponent(item.slug)}">
+                            <strong>${escapeHtml(item.title)}</strong>
+                            <span>${item.dateLabel} · ${item.readingMinutes} 分钟</span>
+                          </a>
+                        `,
+                      )
+                      .join('')}</div>`
+                  : ''
+              }
+            </section>
+            <section class="vh-page-section" id="comments">
+              <h2>评论</h2>
+              <p></p>
+              ${
+                comments.length
+                  ? comments.map((item) => renderCommentTree(item, false, articleCommentFormId)).join('')
+                  : '<article class="vh-comment-item"><div class="comment-content">暂时还没有评论，欢迎留下第一条。</div></article>'
+              }
+            </section>
+            <section class="vh-page-section">
+              <h2>发表评论</h2>
+              <p>雁过留声，人过留名</p>
+              ${renderCommentForm({
+                formId: articleCommentFormId,
+                id: detail.id,
+                kind: 'post',
+                turnstileSiteKey: common.site.commentTurnstileEnabled ? common.site.commentTurnstileSiteKey : '',
+              })}
+            </section>
+          </section>
+        </footer>
+      </article>
+    `;
+
     return c.html(
       renderLayout({
         activePath: `/${detail.slug}`,
@@ -648,132 +937,14 @@ async function renderContentBySlug(c: AppContext): Promise<Response> {
         hero: renderHero({
           common,
           description: detail.description,
-          kicker: 'Page',
+          kicker: detail.categories[0]?.name || 'Article',
           title: detail.title,
         }),
-        main: `
-          <section class="vh-page vh-animation vh-animation-init">
-            ${renderPageHeader(detail.title, '')}
-            <section class="vh-page-section">
-              ${detail.contentHtml}
-            </section>
-          </section>
-        `,
+        main: articleMain,
         title: `${detail.title} - ${common.site.title}`,
       }),
     );
-  }
-
-  const [comments, related] = await Promise.all([
-    getCommentsForPost(
-      c.env,
-      detail.id,
-      common.site.adminEmail,
-      common.site.gravatarBaseUrl
-    ),
-    getRelatedPosts(c.env, common.site, detail.id, detail.categories.map((item) => item.id)),
-  ]);
-
-  const articleCommentFormId = `post-comment-form-${detail.id}`;
-  const articleMain = `
-    <article class="vh-article-main vh-animation vh-animation-init">
-      <header>
-        <h1>${escapeHtml(detail.title)}</h1>
-        <div class="article-meta">
-          <span class="article-meta-item is-date">
-            ${renderIcon('calendar')}
-            <time datetime="${escapeAttribute(detail.publishedAt)}">${escapeHtml(formatArticleMetaDate(detail.publishedAt))}</time>
-          </span>
-          <span class="article-meta-item is-count">
-            ${renderIcon('pen')}
-            <span>${detail.contentText.length || 1}字</span>
-          </span>
-          <span class="article-meta-item is-reading">
-            ${renderIcon('clock')}
-            <span>${detail.readingMinutes}分钟</span>
-          </span>
-          ${
-            detail.categories[0]
-              ? `<a class="article-meta-item is-category" href="/categories/${encodeURIComponent(detail.categories[0].slug)}">${renderIcon('category')}<span>${escapeHtml(detail.categories[0].name)}</span></a>`
-              : ''
-          }
-        </div>
-      </header>
-      <main>
-        ${detail.contentHtml}
-        <section class="tag-list">
-          ${detail.tags
-            .map(
-              (item) => `
-                <a href="/tag/${encodeURIComponent(item.slug)}">
-                  ${renderIcon('tag')}
-                  ${escapeHtml(item.name)}
-                </a>
-              `,
-            )
-            .join('')}
-        </section>
-      </main>
-      <footer>
-        <section class="vh-page">
-          <section class="vh-page-section">
-            <h2>继续阅读</h2>
-            <p>${related.length ? '从同类主题中继续往下读。' : '还没有更多相关文章。'}</p>
-            ${
-              related.length
-                ? `<div class="vh-related-grid">${related
-                    .map(
-                      (item) => `
-                        <a class="vh-related-item" href="/${encodeURIComponent(item.slug)}">
-                          <strong>${escapeHtml(item.title)}</strong>
-                          <span>${item.dateLabel} · ${item.readingMinutes} 分钟</span>
-                        </a>
-                      `,
-                    )
-                    .join('')}</div>`
-                : ''
-            }
-          </section>
-          <section class="vh-page-section" id="comments">
-            <h2>评论</h2>
-            <p></p>
-            ${
-              comments.length
-                ? comments.map((item) => renderCommentTree(item, false, articleCommentFormId)).join('')
-                : '<article class="vh-comment-item"><div class="comment-content">暂时还没有评论，欢迎留下第一条。</div></article>'
-            }
-          </section>
-          <section class="vh-page-section">
-            <h2>发表评论</h2>
-            <p>雁过留声，人过留名</p>
-            ${renderCommentForm({
-              formId: articleCommentFormId,
-              id: detail.id,
-              kind: 'post',
-              turnstileSiteKey: common.site.commentTurnstileEnabled ? common.site.commentTurnstileSiteKey : '',
-            })}
-          </section>
-        </section>
-      </footer>
-    </article>
-  `;
-
-  return c.html(
-    renderLayout({
-      activePath: `/${detail.slug}`,
-      canonicalPath: `/${detail.slug}`,
-      common,
-      description: detail.description,
-      hero: renderHero({
-        common,
-        description: detail.description,
-        kicker: detail.categories[0]?.name || 'Article',
-        title: detail.title,
-      }),
-      main: articleMain,
-      title: `${detail.title} - ${common.site.title}`,
-    }),
-  );
+  });
 }
 
 async function getArchivePosts(
@@ -819,15 +990,13 @@ async function getArchivePosts(
   }
 
   const result = await env.DB.prepare(`
-    SELECT p.*, u.display_name AS author_display_name, u.username AS author_username,
-           u.avatar_url AS author_avatar_url, u.bio AS author_bio
+    SELECT ${ARCHIVE_POST_SELECT_COLUMNS}
     FROM posts p
-    LEFT JOIN users u ON u.id = p.author_id
     WHERE ${whereParts.join(' AND ')}
     ORDER BY COALESCE(p.published_at, p.created_at) DESC
   `).bind(...params).all<RawPostRow>();
 
-  return hydratePostCards(env, site, result.results || []);
+  return hydratePostCards(env, site, result.results || [], { includeCategories: false });
 }
 
 async function getCachedArchivePosts(
@@ -903,12 +1072,13 @@ async function getSiteMeta(env: Env, requestUrl: string): Promise<SiteMeta> {
   const authorName = String(rawSettings.site_author || '').trim() || title;
   const adminEmail = normalizeEmail(rawSettings.admin_email);
   const gravatarBaseUrl = String(rawSettings.gravatar_base_url || '');
+  const mediaCdnUrl = normalizeMediaCdnUrl(rawSettings.media_cdn_url);
   const adminAvatarUrl = adminEmail
     ? buildGravatarUrl(await md5(adminEmail), 96, gravatarBaseUrl, 'mp')
     : '';
-  const faviconUrl = normalizeOptionalUrl(rawSettings.site_favicon);
+  const faviconUrl = rewriteMediaUrl(normalizeOptionalUrl(rawSettings.site_favicon), mediaCdnUrl);
   const logoUrl =
-    normalizeOptionalUrl(rawSettings.site_logo) ||
+    rewriteMediaUrl(normalizeOptionalUrl(rawSettings.site_logo), mediaCdnUrl) ||
     faviconUrl ||
     '/assets/images/logo.png';
   const socialLinks = buildSocialLinks(rawSettings);
@@ -935,6 +1105,7 @@ async function getSiteMeta(env: Env, requestUrl: string): Promise<SiteMeta> {
     icp: String(rawSettings.site_icp || '').trim(),
     keywords: String(rawSettings.site_keywords || '').trim(),
     logoUrl,
+    mediaCdnUrl,
     noticeHtml,
     socialLinks,
     theme,
@@ -1040,8 +1211,7 @@ async function getRecentPosts(
   excludeIds: number[] = [],
 ): Promise<PostCard[]> {
   let query = `
-    SELECT p.*, u.display_name AS author_display_name, u.username AS author_username,
-           u.avatar_url AS author_avatar_url, u.bio AS author_bio
+    SELECT ${POST_CARD_SELECT_COLUMNS}
     FROM posts p
     LEFT JOIN users u ON u.id = p.author_id
     WHERE p.post_type = 'post'
@@ -1058,7 +1228,10 @@ async function getRecentPosts(
   params.push(limit);
 
   const result = await env.DB.prepare(query).bind(...params).all<RawPostRow>();
-  return hydratePostCards(env, site, result.results || []);
+  return hydratePostCards(env, site, result.results || [], {
+    includeCategories: false,
+    includeTags: false,
+  });
 }
 
 async function getRssFeedItems(env: Env, site: SiteMeta, limit: number): Promise<RssFeedItem[]> {
@@ -1092,7 +1265,7 @@ async function getRssFeedItems(env: Env, site: SiteMeta, limit: number): Promise
     return {
       authorName: mapAuthor(row, site.authorName).name,
       categories: [...new Set(categoryNames.filter(Boolean))],
-      contentHtml: absolutizeHtmlUrls(renderBodyContent(contentSource), articleUrl),
+      contentHtml: absolutizeHtmlUrls(renderBodyContent(contentSource, site.mediaCdnUrl), articleUrl),
       excerpt: truncateText(excerptSource, 280),
       link: articleUrl,
       publishedAt: String(row.published_at || row.created_at || ''),
@@ -1270,8 +1443,7 @@ async function getPostList(
   const safeOffset = (safePage - 1) * options.perPage;
 
   const rows = await env.DB.prepare(`
-    SELECT p.*, u.display_name AS author_display_name, u.username AS author_username,
-           u.avatar_url AS author_avatar_url, u.bio AS author_bio
+    SELECT ${POST_CARD_SELECT_COLUMNS}
     FROM posts p
     LEFT JOIN users u ON u.id = p.author_id
     WHERE ${whereClause}
@@ -1389,23 +1561,14 @@ async function getContentDetailBySlug(
     return null;
   }
 
-  let detail = postCard;
-  if (row.post_type === 'post') {
-    await env.DB.prepare(`UPDATE posts SET view_count = view_count + 1 WHERE id = ?`)
-      .bind(row.id)
-      .run();
-    detail = {
-      ...postCard,
-      viewCount: postCard.viewCount + 1,
-    };
-  }
-
   const contentSource = String(row.content || '');
+  const contentText = toPlainText(contentSource);
   return {
-    ...detail,
-    contentHtml: renderBodyContent(contentSource),
-    contentText: toPlainText(contentSource),
-    description: detail.excerpt,
+    ...postCard,
+    contentHtml: renderBodyContent(contentSource, site.mediaCdnUrl),
+    contentText,
+    description: postCard.excerpt,
+    readingMinutes: estimateReadingMinutes(contentText),
   };
 }
 
@@ -1477,8 +1640,7 @@ async function getRelatedPosts(
   categoryIds: number[],
 ): Promise<PostCard[]> {
   let query = `
-    SELECT DISTINCT p.*, u.display_name AS author_display_name, u.username AS author_username,
-           u.avatar_url AS author_avatar_url, u.bio AS author_bio
+    SELECT DISTINCT ${POST_CARD_SELECT_COLUMNS}
     FROM posts p
     LEFT JOIN users u ON u.id = p.author_id
   `;
@@ -1503,10 +1665,13 @@ async function getRelatedPosts(
   query += ` ORDER BY COALESCE(p.published_at, p.created_at) DESC LIMIT 3`;
   const result = await env.DB.prepare(query).bind(...params).all<RawPostRow>();
 
-  return hydratePostCards(env, site, result.results || []);
+  return hydratePostCards(env, site, result.results || [], {
+    includeCategories: false,
+    includeTags: false,
+  });
 }
 
-async function getLinkGroups(env: Env): Promise<LinkGroup[]> {
+async function getLinkGroups(env: Env, mediaCdnUrl = ''): Promise<LinkGroup[]> {
   const [groupResult, linkResult] = await Promise.all([
     env.DB.prepare(`
       SELECT id, name, slug, description
@@ -1527,7 +1692,9 @@ async function getLinkGroups(env: Env): Promise<LinkGroup[]> {
   for (const row of linkResult.results || []) {
     const current = itemsByGroup.get(Number(row.category_id)) || [];
     current.push({
-      avatar: normalizeOptionalUrl(row.avatar) || createMonogramDataUri(String(row.name || 'Link')),
+      avatar:
+        rewriteMediaUrl(normalizeOptionalUrl(row.avatar), mediaCdnUrl) ||
+        createMonogramDataUri(String(row.name || 'Link')),
       categoryName: String(row.category_name || '未分组'),
       description: String(row.description || ''),
       name: String(row.name || '未命名站点'),
@@ -1585,7 +1752,7 @@ async function getMoments(
 
   return {
     items: rows.map((row) => ({
-      author: mapAuthor(row, site.authorName, site.adminAvatarUrl),
+      author: mapAuthor(row, site.authorName, site.adminAvatarUrl, site.mediaCdnUrl),
       commentCount: Number(row.comment_count || 0),
       comments: commentMap.get(Number(row.id)) || [],
       contentHtml: renderCommentContent(String(row.content || '')),
@@ -1593,7 +1760,7 @@ async function getMoments(
       dateLabel: formatLongDate(row.created_at),
       id: Number(row.id),
       likeCount: Number(row.like_count || 0),
-      mediaUrls: parseMediaUrls(row.media_urls),
+      mediaUrls: parseMediaUrls(row.media_urls, site.mediaCdnUrl),
       viewCount: Number(row.view_count || 0),
     })),
     pagination: {
@@ -1667,32 +1834,47 @@ async function getMomentCommentMap(
   }
 }
 
-async function hydratePostCards(env: Env, site: SiteMeta, rows: RawPostRow[]): Promise<PostCard[]> {
+async function hydratePostCards(
+  env: Env,
+  site: SiteMeta,
+  rows: RawPostRow[],
+  options?: {
+    includeCategories?: boolean;
+    includeTags?: boolean;
+  },
+): Promise<PostCard[]> {
   if (!rows.length) {
     return [];
   }
 
   const postIds = rows.map((row) => row.id);
   const [categoryMap, tagMap] = await Promise.all([
-    getCategoryMapForPosts(env, postIds),
-    getTagMapForPosts(env, postIds),
+    options?.includeCategories === false
+      ? Promise.resolve(new Map<number, TaxonomyItem[]>())
+      : getCategoryMapForPosts(env, postIds),
+    options?.includeTags === false
+      ? Promise.resolve(new Map<number, TaxonomyItem[]>())
+      : getTagMapForPosts(env, postIds),
   ]);
 
   return rows.map((row) => {
-    const contentText = toPlainText(String(row.content || ''));
-    const excerptSource = String(row.excerpt || '').trim() || contentText;
-    const excerpt = truncateText(excerptSource, 148);
+    const rawExcerpt = String(row.excerpt || '').trim();
+    const contentText = rawExcerpt ? '' : toPlainText(String(row.content || ''));
+    const excerpt = truncateText(rawExcerpt || contentText, 148);
+    const charCount = Number(row.content_length || 0) || contentText.length || rawExcerpt.length;
 
     return {
-      author: mapAuthor(row, site.authorName),
+      author: mapAuthor(row, site.authorName, '', site.mediaCdnUrl),
       categories: categoryMap.get(row.id) || [],
       commentCount: Number(row.comment_count || 0),
-      coverUrl: normalizeOptionalUrl(row.featured_image_url) || getDefaultCoverUrl(row.id),
+      coverUrl:
+        rewriteMediaUrl(normalizeOptionalUrl(row.featured_image_url), site.mediaCdnUrl) ||
+        getDefaultCoverUrl(row.id),
       dateLabel: formatThemeCardDate(row.published_at || row.created_at),
       excerpt,
       id: row.id,
       publishedAt: String(row.published_at || row.created_at),
-      readingMinutes: estimateReadingMinutes(contentText),
+      readingMinutes: Math.max(1, Math.ceil(charCount / 520)),
       slug: row.slug,
       sticky: Number(row.sticky || 0) === 1,
       tags: tagMap.get(row.id) || [],
@@ -1878,9 +2060,9 @@ function renderHero(input: {
         <p>${escapeHtml(input.description)}</p>
       </div>
       <div class="avatar">
-        <img src="/assets/images/lazy-loading.webp" data-vh-lz-src="${escapeAttribute(
+        <img src="${escapeAttribute(
           headerAvatarUrl,
-        )}" alt="${escapeAttribute(input.common.site.authorName)}" />
+        )}" alt="${escapeAttribute(input.common.site.authorName)}" decoding="async" fetchpriority="high" />
       </div>
       <h3 class="auther">${escapeHtml(input.common.site.authorName)}</h3>
       <p class="desc" data-fallback="${escapeAttribute(
@@ -1895,9 +2077,9 @@ function renderAside(common: CommonSiteData): string {
   return `
     <aside class="vh-aside">
       <section class="vh-aside-item user">
-        <img class="vh-aside-avatar" src="/assets/images/lazy-loading.webp" data-vh-lz-src="${escapeAttribute(
+        <img class="vh-aside-avatar" src="${escapeAttribute(
           asideAvatarUrl,
-        )}" alt="${escapeAttribute(common.site.authorName)}" />
+        )}" alt="${escapeAttribute(common.site.authorName)}" loading="lazy" decoding="async" />
         <span class="vh-aside-auther">${escapeHtml(common.site.authorName)}</span>
         <p class="vh-aside-motto">${escapeHtml(common.site.description)}</p>
         ${
@@ -2140,9 +2322,9 @@ function renderPostCard(post: PostCard, options?: { badge?: string }): string {
   return `
     <article class="vh-article-item vh-animation vh-animation-init vh-article-link${post.sticky ? ' active' : ''}">
       <section class="vh-article-banner">
-        <img src="/assets/images/lazy-loading.webp" data-vh-lz-src="${escapeAttribute(
+        <img src="${escapeAttribute(
           post.coverUrl,
-        )}" alt="${escapeAttribute(post.title)}" />
+        )}" alt="${escapeAttribute(post.title)}" loading="lazy" decoding="async" />
       </section>
       <header>
         <h3>
@@ -2173,9 +2355,9 @@ function renderLinkItem(item: LinkItem): string {
     <a href="${escapeAttribute(item.url)}" target="${escapeAttribute(
       item.target || '_blank',
     )}" rel="${escapeAttribute(relValue)}">
-      <img class="avatar" src="/assets/images/lazy-loading.webp" data-vh-lz-src="${escapeAttribute(
+      <img class="avatar" src="${escapeAttribute(
         item.avatar,
-      )}" alt="${escapeAttribute(item.name)}" />
+      )}" alt="${escapeAttribute(item.name)}" loading="lazy" decoding="async" />
       <div class="link-info">
         <span>${escapeHtml(item.name)}</span>
         <p>${escapeHtml(item.description || item.categoryName)}</p>
@@ -2200,9 +2382,9 @@ function renderMomentItem(item: MomentItem, turnstileSiteKey = ''): string {
               aria-label="查看第 ${index + 1} 张大图"
               aria-haspopup="dialog"
             >
-              <img src="/assets/images/lazy-loading.webp" data-vh-lz-src="${escapeAttribute(
+              <img src="${escapeAttribute(
                 url,
-              )}" alt="${escapeAttribute(item.author.name)} 发布的第 ${index + 1} 张图片" />
+              )}" alt="${escapeAttribute(item.author.name)} 发布的第 ${index + 1} 张图片" loading="lazy" decoding="async" />
             </button>
           `,
         )
@@ -2216,9 +2398,9 @@ function renderMomentItem(item: MomentItem, turnstileSiteKey = ''): string {
   return `
     <article class="moment-entry" data-moment-entry>
       <header>
-        <img src="/assets/images/lazy-loading.webp" data-vh-lz-src="${escapeAttribute(
+        <img src="${escapeAttribute(
           item.author.avatarUrl,
-        )}" alt="${escapeAttribute(item.author.name)}" />
+        )}" alt="${escapeAttribute(item.author.name)}" loading="lazy" decoding="async" />
         <div class="info">
           <span>${escapeHtml(item.author.name)}</span>
           <time>${escapeHtml(item.dateLabel)}</time>
@@ -2269,7 +2451,7 @@ function renderCommentTree(
     <article class="vh-comment-item ${nested ? 'child' : ''}">
       <div class="comment-head">
         <div class="comment-author">
-          <img src="${escapeAttribute(node.avatarUrl)}" alt="${escapeAttribute(node.authorName)}">
+          <img src="${escapeAttribute(node.avatarUrl)}" alt="${escapeAttribute(node.authorName)}" loading="lazy" decoding="async">
           <div class="comment-author-meta">
             <div class="comment-author-name-row">
               ${authorNameMarkup}
@@ -2316,7 +2498,7 @@ function renderMomentCommentTree(
     <article class="vh-comment-item ${nested ? 'child' : ''}" id="moment-comment-${node.id}">
       <div class="comment-head">
         <div class="comment-author">
-          <img src="${escapeAttribute(node.avatarUrl)}" alt="${escapeAttribute(node.authorName)}">
+          <img src="${escapeAttribute(node.avatarUrl)}" alt="${escapeAttribute(node.authorName)}" loading="lazy" decoding="async">
           <div class="comment-author-meta">
             <div class="comment-author-name-row">
               ${authorNameMarkup}
@@ -2784,13 +2966,13 @@ function mapAuthor(row: {
   author_bio: string | null;
   author_display_name: string | null;
   author_username: string | null;
-}, fallbackName: string, fallbackAvatarUrl = ''): AuthorInfo {
+}, fallbackName: string, fallbackAvatarUrl = '', mediaCdnUrl = ''): AuthorInfo {
   const username = String(row.author_username || fallbackName);
   const name = String(row.author_display_name || row.author_username || fallbackName);
   return {
     avatarUrl:
-      normalizeOptionalUrl(row.author_avatar_url) ||
-      normalizeOptionalUrl(fallbackAvatarUrl) ||
+      rewriteMediaUrl(normalizeOptionalUrl(row.author_avatar_url), mediaCdnUrl) ||
+      rewriteMediaUrl(normalizeOptionalUrl(fallbackAvatarUrl), mediaCdnUrl) ||
       createMonogramDataUri(name),
     bio: String(row.author_bio || ''),
     name,
@@ -2880,7 +3062,7 @@ function createCoverDataUri(title: string): string {
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }
 
-function renderBodyContent(content: string): string {
+function renderBodyContent(content: string, mediaCdnUrl = ''): string {
   if (!content.trim()) {
     return '<p>暂无内容。</p>';
   }
@@ -2937,17 +3119,26 @@ function renderBodyContent(content: string): string {
         target: '_blank',
         rel: 'noopener noreferrer',
       }),
+      img: (tagName, attribs) => ({
+        tagName,
+        attribs: {
+          ...attribs,
+          loading: attribs.loading || 'lazy',
+          decoding: attribs.decoding || 'async',
+          ...(attribs.src ? { src: rewriteMediaUrl(attribs.src, mediaCdnUrl) } : {}),
+        },
+      }),
     },
   });
 
-  return sanitized;
+  return rewriteHtmlMediaUrls(sanitized, mediaCdnUrl);
 }
 
 function renderCommentContent(content: string): string {
   return escapeHtml(content).replace(/\n/g, '<br>');
 }
 
-function parseMediaUrls(mediaUrls: string | null): string[] {
+function parseMediaUrls(mediaUrls: string | null, mediaCdnUrl = ''): string[] {
   if (!mediaUrls) {
     return [];
   }
@@ -2955,7 +3146,7 @@ function parseMediaUrls(mediaUrls: string | null): string[] {
   try {
     const parsed = JSON.parse(mediaUrls);
     return Array.isArray(parsed)
-      ? parsed.map((item) => String(item)).filter(Boolean)
+      ? parsed.map((item) => rewriteMediaUrl(String(item), mediaCdnUrl)).filter(Boolean)
       : [];
   } catch {
     return [];

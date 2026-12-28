@@ -1,13 +1,19 @@
-import type { Env } from '../types';
+import type { Context } from 'hono';
+import type { AppEnv, Env } from '../types';
 import { clearSettingsCache, getSiteSettings, normalizeBaseUrl } from '../utils';
 
-// Public pages are cached in isolate memory and the Cache API (both free and unmetered),
+// Public pages and data are cached in isolate memory and the Cache API (both free and unmetered),
 // instead of KV whose free tier only allows 1,000 writes per day.
 // Every key embeds a version stored in site_settings; bumping it invalidates all colos at once.
 export const PUBLIC_CACHE_VERSION_SETTING = 'public_cache_version';
-export const PUBLIC_COMMON_CACHE_TTL_SECONDS = 300;
-export const PUBLIC_RSS_CACHE_TTL_SECONDS = 900;
-export const PUBLIC_SITEMAP_CACHE_TTL_SECONDS = 3600;
+export const PUBLIC_ASSET_VERSION = 'v5';
+export const PUBLIC_COMMON_CACHE_TTL_SECONDS = 3600;
+export const PUBLIC_RSS_CACHE_TTL_SECONDS = 3600;
+export const PUBLIC_SITEMAP_CACHE_TTL_SECONDS = 21600;
+
+export const PUBLIC_HTML_CACHE_CONTROL = 'public, max-age=60, s-maxage=300, stale-while-revalidate=600';
+export const PUBLIC_FEED_CACHE_CONTROL = 'public, max-age=900, s-maxage=1800, stale-while-revalidate=3600';
+export const PUBLIC_META_CACHE_CONTROL = 'public, max-age=3600, s-maxage=7200, stale-while-revalidate=86400';
 
 const MEMORY_CACHE_LIMIT = 200;
 const memoryCache = new Map<string, { expiresAt: number; payload: string }>();
@@ -28,15 +34,78 @@ export function buildPublicCacheKey(requestUrl: string, name: string, ...parts: 
   return url.toString();
 }
 
-async function getPublicCacheVersion(env: Env): Promise<string> {
+export async function getPublicCacheVersion(env: Env): Promise<string> {
   const settings = await getSiteSettings(env);
   return String(settings[PUBLIC_CACHE_VERSION_SETTING] || '0');
 }
 
-function getEdgeCache(): Cache | null {
+export function runInBackground(c: Context<AppEnv>, promise: Promise<unknown>): void {
+  const safePromise = promise.catch(() => undefined);
+  try {
+    c.executionCtx.waitUntil(safePromise);
+  } catch {
+    void safePromise;
+  }
+}
+
+export function getEdgeCache(): Cache | null {
   return typeof caches !== 'undefined' && 'default' in caches
     ? (caches as unknown as { default: Cache }).default
     : null;
+}
+
+export function buildEdgeCacheRequest(
+  requestUrl: string,
+  allowedQueryParams: readonly string[] = [],
+  version = '',
+  variantSuffix = '',
+): Request {
+  const incoming = new URL(requestUrl);
+  const canonical = new URL(incoming.pathname, incoming.origin);
+
+  for (const key of allowedQueryParams) {
+    const value = incoming.searchParams.get(key);
+    if (value !== null && value !== '') {
+      canonical.searchParams.set(key, value);
+    }
+  }
+
+  if (version) {
+    canonical.searchParams.set('__cv', version);
+  }
+
+  if (variantSuffix) {
+    canonical.searchParams.set('__v', variantSuffix);
+  }
+
+  return new Request(canonical.toString(), { method: 'GET' });
+}
+
+export async function matchEdgeCache(cacheRequest: Request): Promise<Response | null> {
+  const edgeCache = getEdgeCache();
+  if (!edgeCache) {
+    return null;
+  }
+
+  try {
+    const cached = await edgeCache.match(cacheRequest);
+    return cached || null;
+  } catch {
+    return null;
+  }
+}
+
+export function putEdgeCache(
+  c: Context<AppEnv>,
+  cacheRequest: Request,
+  response: Response,
+): void {
+  const edgeCache = getEdgeCache();
+  if (!edgeCache) {
+    return;
+  }
+
+  runInBackground(c, edgeCache.put(cacheRequest, response.clone()));
 }
 
 function rememberInMemory(key: string, payload: string, expiresAt: number): void {

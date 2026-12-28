@@ -113,6 +113,12 @@ links.get('/', optionalAuthMiddleware, async (c) => {
 
     c.header('X-WP-Total', total.toString());
     c.header('X-WP-TotalPages', totalPages.toString());
+    c.header(
+      'Cache-Control',
+      !user && visible === 'yes' && !search
+        ? 'public, max-age=60, s-maxage=300, stale-while-revalidate=600'
+        : 'private, no-store'
+    );
 
     return c.json(results.map((link) => formatLinkResponse(link, baseUrl)));
   } catch (error: any) {

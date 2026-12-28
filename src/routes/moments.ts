@@ -10,7 +10,8 @@ import {
   md5,
   parsePageParam,
   parsePerPageParam,
-  parseSqlOrder
+  parseSqlOrder,
+  rewriteMediaUrl
 } from '../utils';
 import { authMiddleware, optionalAuthMiddleware, requireRole } from '../auth';
 import { sendCommentNotifications } from '../mail';
@@ -19,6 +20,7 @@ import {
   getApprovedStatusDelta,
   moderateCommentSubmission,
 } from '../comment-security';
+import { bumpPublicCacheVersion, runInBackground } from '../public-site/cache';
 
 const moments = new Hono<AppEnv>();
 
@@ -49,9 +51,13 @@ function formatMomentResponse(
   author: any,
   baseUrl: string,
   adminAvatarUrl = '',
-  gravatarBaseUrl?: unknown
+  gravatarBaseUrl?: unknown,
+  mediaCdnUrl?: unknown
 ) {
-  const mediaUrls = moment.media_urls ? JSON.parse(moment.media_urls) : [];
+  const rawMediaUrls = moment.media_urls ? JSON.parse(moment.media_urls) : [];
+  const mediaUrls = Array.isArray(rawMediaUrls)
+    ? rawMediaUrls.map((url: unknown) => rewriteMediaUrl(url, mediaCdnUrl)).filter(Boolean)
+    : [];
 
   return {
     id: moment.id,
@@ -62,7 +68,7 @@ function formatMomentResponse(
     author: author.id,
     author_name: author.display_name || author.username,
     author_avatar:
-      author.avatar_url ||
+      rewriteMediaUrl(author.avatar_url, mediaCdnUrl) ||
       adminAvatarUrl ||
       buildGravatarUrl(String(moment.author_id), 96, gravatarBaseUrl, 'mp'),
     status: moment.status,
@@ -112,36 +118,6 @@ function formatMomentCommentResponse(comment: any, baseUrl: string, isAdmin = fa
   return response;
 }
 
-async function ensureMomentCommentTables(env: Env): Promise<void> {
-  await env.DB.prepare(`
-    CREATE TABLE IF NOT EXISTS moment_comments (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      moment_id INTEGER NOT NULL,
-      parent_id INTEGER DEFAULT 0,
-      author_name TEXT NOT NULL,
-      author_email TEXT NOT NULL,
-      author_url TEXT,
-      author_ip TEXT,
-      content TEXT NOT NULL,
-      status TEXT DEFAULT 'pending' CHECK(status IN ('approved', 'pending', 'spam', 'trash')),
-      user_id INTEGER,
-      created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-      FOREIGN KEY (moment_id) REFERENCES moments(id) ON DELETE CASCADE,
-      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
-    )
-  `).run();
-
-  await env.DB.prepare(
-    'CREATE INDEX IF NOT EXISTS idx_moment_comments_moment ON moment_comments(moment_id)',
-  ).run();
-  await env.DB.prepare(
-    'CREATE INDEX IF NOT EXISTS idx_moment_comments_parent ON moment_comments(parent_id)',
-  ).run();
-  await env.DB.prepare(
-    'CREATE INDEX IF NOT EXISTS idx_moment_comments_status ON moment_comments(status)',
-  ).run();
-}
-
 function getClientIp(c: any): string {
   return (
     c.req.header('cf-connecting-ip') ||
@@ -186,76 +162,74 @@ moments.get('/', optionalAuthMiddleware, async (c) => {
 
     const offset = (page - 1) * perPage;
 
-    let query = 'SELECT * FROM moments WHERE 1=1';
-    const params: any[] = [];
+    const filters: string[] = [];
+    const filterParams: any[] = [];
 
     if (status && !includeAllStatuses) {
-      query += ' AND status = ?';
-      params.push(status);
+      filters.push('m.status = ?');
+      filterParams.push(status);
     }
 
     if (user && (includeAllStatuses || status !== 'publish') && !isEditorRole(user)) {
-      query += ' AND author_id = ?';
-      params.push(user.userId);
+      filters.push('m.author_id = ?');
+      filterParams.push(user.userId);
     }
 
     if (author) {
-      query += ' AND author_id = ?';
-      params.push(parseInt(author));
+      filters.push('m.author_id = ?');
+      filterParams.push(parseInt(author));
     }
 
     if (search) {
-      query += ' AND content LIKE ?';
-      params.push(`%${search}%`);
+      filters.push('m.content LIKE ?');
+      filterParams.push(`%${search}%`);
     }
 
-    query += ` ORDER BY created_at ${order} LIMIT ? OFFSET ?`;
-    params.push(perPage, offset);
+    const whereClause = filters.length ? `WHERE ${filters.join(' AND ')}` : '';
+    const query = `
+      SELECT m.*, u.id AS u_id, u.username AS u_username, u.display_name AS u_display_name, u.avatar_url AS u_avatar_url
+      FROM moments m
+      LEFT JOIN users u ON u.id = m.author_id
+      ${whereClause}
+      ORDER BY m.created_at ${order}
+      LIMIT ? OFFSET ?
+    `;
+    const countQuery = `SELECT COUNT(*) as total FROM moments m ${whereClause}`;
 
-    const result = await c.env.DB.prepare(query).bind(...params).all();
+    const [result, countResult] = await Promise.all([
+      c.env.DB.prepare(query).bind(...filterParams, perPage, offset).all(),
+      c.env.DB.prepare(countQuery).bind(...filterParams).first<{ total: number }>()
+    ]);
+    const total = Number(countResult?.total || 0);
 
-    let countQuery = 'SELECT COUNT(*) as total FROM moments WHERE 1=1';
-    const countParams: any[] = [];
-    if (status && !includeAllStatuses) {
-      countQuery += ' AND status = ?';
-      countParams.push(status);
-    }
-    if (user && (includeAllStatuses || status !== 'publish') && !isEditorRole(user)) {
-      countQuery += ' AND author_id = ?';
-      countParams.push(user.userId);
-    }
-    if (author) {
-      countQuery += ' AND author_id = ?';
-      countParams.push(parseInt(author));
-    }
-    if (search) {
-      countQuery += ' AND content LIKE ?';
-      countParams.push(`%${search}%`);
-    }
-    const countResult = await c.env.DB.prepare(countQuery).bind(...countParams).first();
-    const total = (countResult as any)?.total || 0;
+    const formattedMoments = (result.results || []).map((moment: any) => {
+      const authorRecord = {
+        id: moment.u_id ?? moment.author_id,
+        username: moment.u_username ?? '',
+        display_name: moment.u_display_name ?? null,
+        avatar_url: moment.u_avatar_url ?? null,
+      };
+      return formatMomentResponse(
+        moment,
+        authorRecord,
+        baseUrl,
+        adminAvatarUrl,
+        settings?.gravatar_base_url,
+        settings?.media_cdn_url
+      );
+    });
 
-    const formattedMoments = await Promise.all(
-      result.results.map(async (moment: any) => {
-        const authorRecord = await c.env.DB.prepare('SELECT * FROM users WHERE id = ?')
-          .bind(moment.author_id)
-          .first();
-        return formatMomentResponse(
-          moment,
-          authorRecord,
-          baseUrl,
-          adminAvatarUrl,
-          settings?.gravatar_base_url
-        );
-      }),
-    );
-
-    const headers = buildPaginationHeaders(
-      page,
-      perPage,
-      total,
-      `${baseUrl}/wp-json/wp/v2/moments`,
-    );
+    const headers: Record<string, string> = {
+      ...buildPaginationHeaders(
+        page,
+        perPage,
+        total,
+        `${baseUrl}/wp-json/wp/v2/moments`,
+      ),
+      'Cache-Control': !user && status === 'publish' && !search
+        ? 'public, max-age=60, s-maxage=300, stale-while-revalidate=600'
+        : 'private, no-store',
+    };
 
     return c.json(formattedMoments, 200, headers);
   } catch (error) {
@@ -267,8 +241,6 @@ moments.get('/', optionalAuthMiddleware, async (c) => {
 // GET /wp/v2/moments/comments/all - Admin list all moment comments
 moments.get('/comments/all', authMiddleware, async (c) => {
   try {
-    await ensureMomentCommentTables(c.env);
-
     const user = (c as any).get('user') as JWTPayload;
     const isAdmin = ['administrator', 'editor'].includes(user.role);
     if (!isAdmin) {
@@ -333,8 +305,6 @@ moments.get('/comments/all', authMiddleware, async (c) => {
 // GET /wp/v2/moments/:id/comments - List moment comments
 moments.get('/:id/comments', optionalAuthMiddleware, async (c) => {
   try {
-    await ensureMomentCommentTables(c.env);
-
     const settings = await getSiteSettings(c.env);
     const baseUrl = getBaseUrl(settings?.site_url);
     const id = parseInt(c.req.param('id') || '');
@@ -421,8 +391,6 @@ moments.get('/:id/comments', optionalAuthMiddleware, async (c) => {
 // POST /wp/v2/moments/:id/comments - Create moment comment
 moments.post('/:id/comments', optionalAuthMiddleware, async (c) => {
   try {
-    await ensureMomentCommentTables(c.env);
-
     const settings = await getSiteSettings(c.env);
     const baseUrl = getBaseUrl(settings?.site_url);
     const momentId = parseInt(c.req.param('id') || '');
@@ -555,7 +523,8 @@ moments.post('/:id/comments', optionalAuthMiddleware, async (c) => {
 
     const formattedComment = formatMomentCommentResponse(newComment, baseUrl, !!userId);
 
-    c.executionCtx.waitUntil(
+    runInBackground(
+      c,
       sendCommentNotifications(c.env, {
         comment: newComment,
         idempotencyKeyPrefix: 'moment-comment',
@@ -569,6 +538,10 @@ moments.post('/:id/comments', optionalAuthMiddleware, async (c) => {
       })
     );
 
+    if (commentStatus === 'approved' && !userId) {
+      runInBackground(c, bumpPublicCacheVersion(c.env));
+    }
+
     return c.json(formattedComment, 201);
   } catch (error) {
     console.error('Error creating moment comment:', error);
@@ -579,8 +552,6 @@ moments.post('/:id/comments', optionalAuthMiddleware, async (c) => {
 // PUT /wp/v2/moments/:id/comments/:commentId - Update moment comment
 moments.put('/:id/comments/:commentId', authMiddleware, async (c) => {
   try {
-    await ensureMomentCommentTables(c.env);
-
     const user = (c as any).get('user') as JWTPayload;
     const isAdmin = ['administrator', 'editor'].includes(user.role);
     if (!isAdmin) {
@@ -674,7 +645,8 @@ moments.put('/:id/comments/:commentId', authMiddleware, async (c) => {
         getMomentOr404(c.env, momentId)
       ]);
 
-      c.executionCtx.waitUntil(
+      runInBackground(
+        c,
         sendCommentNotifications(c.env, {
           comment: updatedComment,
           idempotencyKeyPrefix: 'moment-comment',
@@ -700,8 +672,6 @@ moments.put('/:id/comments/:commentId', authMiddleware, async (c) => {
 // DELETE /wp/v2/moments/:id/comments/:commentId - Delete moment comment
 moments.delete('/:id/comments/:commentId', authMiddleware, async (c) => {
   try {
-    await ensureMomentCommentTables(c.env);
-
     const user = (c as any).get('user') as JWTPayload;
     const isAdmin = ['administrator', 'editor'].includes(user.role);
     if (!isAdmin) {
@@ -771,6 +741,7 @@ moments.post('/:id/like', async (c) => {
       .bind(id)
       .first<{ like_count: number }>();
 
+    runInBackground(c, bumpPublicCacheVersion(c.env));
     return c.json({
       id,
       like_count: Number(updated?.like_count || 0),
@@ -801,6 +772,7 @@ moments.delete('/:id/like', async (c) => {
       .bind(id)
       .first<{ like_count: number }>();
 
+    runInBackground(c, bumpPublicCacheVersion(c.env));
     return c.json({
       id,
       like_count: Number(updated?.like_count || 0),
@@ -838,13 +810,16 @@ moments.get('/:id', optionalAuthMiddleware, async (c) => {
       .first();
 
     if (!user) {
-      await c.env.DB.prepare('UPDATE moments SET view_count = view_count + 1 WHERE id = ?')
-        .bind(id)
-        .run();
+      runInBackground(
+        c,
+        c.env.DB.prepare('UPDATE moments SET view_count = view_count + 1 WHERE id = ?')
+          .bind(id)
+          .run()
+      );
     }
 
     return c.json(
-      formatMomentResponse(moment, author, baseUrl, adminAvatarUrl, settings?.gravatar_base_url)
+      formatMomentResponse(moment, author, baseUrl, adminAvatarUrl, settings?.gravatar_base_url, settings?.media_cdn_url)
     );
   } catch (error) {
     console.error('Error fetching moment:', error);
@@ -891,7 +866,7 @@ moments.post('/', authMiddleware, requireRole('administrator', 'editor', 'author
     );
 
     return c.json(
-      formatMomentResponse(moment, author, baseUrl, adminAvatarUrl, settings?.gravatar_base_url),
+      formatMomentResponse(moment, author, baseUrl, adminAvatarUrl, settings?.gravatar_base_url, settings?.media_cdn_url),
       201
     );
   } catch (error) {
@@ -969,7 +944,7 @@ moments.put('/:id', authMiddleware, async (c) => {
     );
 
     return c.json(
-      formatMomentResponse(moment, author, baseUrl, adminAvatarUrl, settings?.gravatar_base_url)
+      formatMomentResponse(moment, author, baseUrl, adminAvatarUrl, settings?.gravatar_base_url, settings?.media_cdn_url)
     );
   } catch (error) {
     console.error('Error updating moment:', error);
@@ -1023,7 +998,7 @@ moments.delete('/:id', authMiddleware, async (c) => {
     );
 
     return c.json(
-      formatMomentResponse(moment, author, baseUrl, adminAvatarUrl, settings?.gravatar_base_url)
+      formatMomentResponse(moment, author, baseUrl, adminAvatarUrl, settings?.gravatar_base_url, settings?.media_cdn_url)
     );
   } catch (error) {
     console.error('Error deleting moment:', error);

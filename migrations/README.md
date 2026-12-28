@@ -11,6 +11,7 @@
 - `0011_add_site_theme_setting.sql` - 为博客前台增加可切换的内置主题设置
 - `0012_add_page_menu_fields.sql` - 为页面增加菜单隐藏与优先级设置
 - `0013_add_post_listing_indexes.sql` - 为前台文章列表查询增加组合索引
+- `0014_add_media_cdn_url.sql` - 为媒体文件增加可选的 R2 / CDN 公开域名设置
 
 ## 如何应用迁移
 

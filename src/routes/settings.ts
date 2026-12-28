@@ -1,6 +1,6 @@
 import { Hono } from 'hono'
 import type { AppEnv } from '../types'
-import { clearSettingsCache, normalizeGravatarBaseUrl } from '../utils'
+import { clearSettingsCache, normalizeGravatarBaseUrl, normalizeMediaCdnUrl } from '../utils'
 import { authMiddleware, requireRole } from '../auth'
 
 const settings = new Hono<AppEnv>()
@@ -17,6 +17,7 @@ const PUBLIC_SETTING_KEYS = new Set([
   'site_author',
   'site_theme',
   'gravatar_base_url',
+  'media_cdn_url',
   'home_posts_per_page',
   'comment_turnstile_enabled',
   'comment_turnstile_site_key',
@@ -52,7 +53,9 @@ settings.get('/admin', authMiddleware, requireRole('administrator'), async (c) =
       settingsObj[key] = row.setting_value as string
     }
 
-    return c.json(settingsObj)
+    return c.json(settingsObj, 200, {
+      'Cache-Control': 'public, max-age=60, s-maxage=300, stale-while-revalidate=600'
+    })
   } catch (error) {
     console.error('Error fetching settings:', error)
     return c.json({ error: 'Failed to fetch settings' }, 500)
@@ -77,7 +80,9 @@ settings.get('/', async (c) => {
       }
     }
 
-    return c.json(settingsObj)
+    return c.json(settingsObj, 200, {
+      'Cache-Control': 'public, max-age=60, s-maxage=300, stale-while-revalidate=600'
+    })
   } catch (error) {
     console.error('Error fetching settings:', error)
     return c.json({ error: 'Failed to fetch settings' }, 500)
@@ -118,8 +123,9 @@ settings.put('/', authMiddleware, requireRole('administrator'), async (c) => {
   try {
     const body = await c.req.json()
 
-    // 批量更新设置
+    // 批量更新设置（使用 D1 batch 单次往返）
     const updates = Object.entries(body)
+    const statements: D1PreparedStatement[] = []
 
     for (const [key, value] of updates) {
       if (SENSITIVE_SETTING_KEYS.has(key) && !String(value || '').trim()) {
@@ -128,15 +134,23 @@ settings.put('/', authMiddleware, requireRole('administrator'), async (c) => {
 
       const settingValue = key === 'gravatar_base_url'
         ? normalizeGravatarBaseUrl(value)
-        : value as string
+        : key === 'media_cdn_url'
+          ? normalizeMediaCdnUrl(value)
+          : value as string
 
-      await c.env.DB.prepare(`
-        INSERT INTO site_settings (setting_key, setting_value, updated_at)
-        VALUES (?, ?, CURRENT_TIMESTAMP)
-        ON CONFLICT(setting_key) DO UPDATE SET
-          setting_value = excluded.setting_value,
-          updated_at = CURRENT_TIMESTAMP
-      `).bind(key, settingValue).run()
+      statements.push(
+        c.env.DB.prepare(`
+          INSERT INTO site_settings (setting_key, setting_value, updated_at)
+          VALUES (?, ?, CURRENT_TIMESTAMP)
+          ON CONFLICT(setting_key) DO UPDATE SET
+            setting_value = excluded.setting_value,
+            updated_at = CURRENT_TIMESTAMP
+        `).bind(key, settingValue)
+      )
+    }
+
+    if (statements.length > 0) {
+      await c.env.DB.batch(statements)
     }
 
     // Clear settings cache
@@ -163,7 +177,9 @@ settings.put('/:key', authMiddleware, requireRole('administrator'), async (c) =>
 
     const settingValue = key === 'gravatar_base_url'
       ? normalizeGravatarBaseUrl(value)
-      : value
+      : key === 'media_cdn_url'
+        ? normalizeMediaCdnUrl(value)
+        : value
 
     await c.env.DB.prepare(`
       INSERT INTO site_settings (setting_key, setting_value, updated_at)
