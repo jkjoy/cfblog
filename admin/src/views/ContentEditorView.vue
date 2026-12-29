@@ -1,5 +1,16 @@
 <script setup lang="ts">
-import { ArrowLeft, Image as ImageIcon, Plus, Save, Search, X } from '@lucide/vue';
+import {
+  ArrowLeft,
+  ExternalLink,
+  Image as ImageIcon,
+  PanelRight,
+  Plus,
+  Save,
+  Search,
+  Sparkles,
+  UploadCloud,
+  X,
+} from '@lucide/vue';
 import {
   NButton,
   NDatePicker,
@@ -15,9 +26,10 @@ import {
   NSpin,
   NSwitch,
   NTag,
+  NTooltip,
   useMessage,
 } from 'naive-ui';
-import { computed, reactive, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router';
 import { ApiError, apiAllPages, apiFetch, apiJson } from '../api/client';
 import MarkdownEditor from '../components/MarkdownEditor.vue';
@@ -61,6 +73,7 @@ interface MediaItem {
   media_details: { file: string };
 }
 
+const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 const props = defineProps<{ kind: ContentKind }>();
 const auth = useAuthStore();
 const message = useMessage();
@@ -72,6 +85,7 @@ const saving = ref(false);
 const dependencyLoading = ref(false);
 const creatingTag = ref(false);
 const mediaLoading = ref(false);
+const mediaUploading = ref(false);
 const mediaOpen = ref(false);
 const mediaMode = ref<MediaMode>('content');
 const mediaItems = ref<MediaItem[]>([]);
@@ -81,7 +95,10 @@ const categories = ref<TermItem[]>([]);
 const tags = ref<TermItem[]>([]);
 const parentPages = ref<EditorContent[]>([]);
 const newTagName = ref('');
+const sidebarCollapsed = ref(false);
+const lastSavedTime = ref('');
 const markdownEditor = ref<InstanceType<typeof MarkdownEditor> | null>(null);
+const mediaFileInput = ref<HTMLInputElement | null>(null);
 const savedSnapshot = ref('');
 let requestVersion = 0;
 let allowLeave = false;
@@ -112,7 +129,22 @@ const isEditing = computed(() => contentId.value !== null);
 const pageTitle = computed(() => t(isEditing.value
   ? (isPost.value ? 'editor.editPost' : 'editor.editPage')
   : (isPost.value ? 'editor.createPost' : 'editor.createPage')));
-const listRoute = computed(() => isPost.value ? '/posts' : '/pages');
+const listRoute = computed(() => (isPost.value ? '/posts' : '/pages'));
+const liveUrl = computed(() => (isEditing.value && form.status === 'publish' && form.slug.trim() ? `/${form.slug.trim()}` : ''));
+
+const statusMeta = computed(() => {
+  switch (form.status) {
+    case 'publish':
+      return { label: t('content.statusPublish'), type: 'success' as const };
+    case 'pending':
+      return { label: t('content.statusPending'), type: 'warning' as const };
+    case 'private':
+      return { label: t('content.statusPrivate'), type: 'info' as const };
+    default:
+      return { label: t('content.statusDraft'), type: 'default' as const };
+  }
+});
+
 const statusOptions = computed(() => {
   const role = auth.user?.role || '';
   const canPublish = isPost.value
@@ -142,6 +174,11 @@ const commentOptions = computed(() => [
 ]);
 const snapshot = computed(() => JSON.stringify({ ...form }));
 const dirty = computed(() => !loading.value && savedSnapshot.value !== snapshot.value);
+const excerptLength = computed(() => form.excerpt.trim().length);
+
+function formatClock(date = new Date()) {
+  return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+}
 
 function resetForm() {
   Object.assign(form, {
@@ -149,6 +186,7 @@ function resetForm() {
     sticky: false, publishDate: null, categories: [], tags: [], featuredImageUrl: '', parent: 0,
     menuHidden: false, menuPriority: 0,
   });
+  lastSavedTime.value = '';
 }
 
 function applyContent(data: EditorContent) {
@@ -218,6 +256,7 @@ async function initializeEditor() {
 }
 
 async function saveContent() {
+  if (saving.value || loading.value) return;
   if (!form.title.trim()) {
     message.warning(t('editor.titleRequired'));
     return;
@@ -253,6 +292,7 @@ async function saveContent() {
     const data = await response.json() as EditorContent;
     applyContent(data);
     savedSnapshot.value = snapshot.value;
+    lastSavedTime.value = formatClock();
     message.success(t(contentId.value ? 'editor.updated' : 'editor.created'));
 
     if (!contentId.value) {
@@ -264,6 +304,22 @@ async function saveContent() {
   } finally {
     saving.value = false;
   }
+}
+
+function fillExcerptFromContent() {
+  const plain = form.content
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`([^`]*)`/g, '$1')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/^>\s+/gm, '')
+    .replace(/[*_~]+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!plain) return;
+  form.excerpt = plain.length > 140 ? `${plain.slice(0, 140).trim()}…` : plain;
+  message.success(t('editor.excerptAutoFilled'));
 }
 
 async function createTag() {
@@ -302,6 +358,69 @@ async function loadMedia() {
   }
 }
 
+async function uploadSingleImage(file: File): Promise<MediaItem | null> {
+  if (!file.type.startsWith('image/')) {
+    message.warning(t('editor.imageOnly'));
+    return null;
+  }
+  if (file.size > MAX_UPLOAD_BYTES) {
+    message.error(t('media.fileTooLarge'));
+    return null;
+  }
+  const title = file.name.replace(/\.[^/.]+$/, '') || 'image';
+  const formData = new FormData();
+  formData.set('file', file);
+  formData.set('title', title);
+  const response = await apiFetch('/media', { method: 'POST', body: formData }, auth.token);
+  return response.json() as Promise<MediaItem>;
+}
+
+async function handleEditorImageUpload(files: File[]) {
+  if (!files.length || mediaUploading.value) return;
+  mediaUploading.value = true;
+  try {
+    const snippets: string[] = [];
+    for (const file of files) {
+      const uploaded = await uploadSingleImage(file);
+      if (uploaded?.source_url) {
+        const alt = uploaded.alt_text || uploaded.title?.rendered || uploaded.media_details?.file || '';
+        snippets.push(`![${alt}](${uploaded.source_url})`);
+      }
+    }
+    if (snippets.length) {
+      markdownEditor.value?.insertText(snippets.join('\n'));
+      message.success(t('editor.uploadSuccess'));
+    }
+  } catch (error) {
+    message.error(error instanceof ApiError ? error.message : t('editor.uploadFailed'));
+  } finally {
+    mediaUploading.value = false;
+  }
+}
+
+function triggerMediaUpload() {
+  mediaFileInput.value?.click();
+}
+
+async function handleDrawerFileSelect(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = '';
+  if (!file || mediaUploading.value) return;
+  mediaUploading.value = true;
+  try {
+    const uploaded = await uploadSingleImage(file);
+    if (uploaded?.source_url) {
+      chooseMedia(uploaded);
+      message.success(t('editor.uploadSuccess'));
+    }
+  } catch (error) {
+    message.error(error instanceof ApiError ? error.message : t('editor.uploadFailed'));
+  } finally {
+    mediaUploading.value = false;
+  }
+}
+
 function openMedia(mode: MediaMode) {
   mediaMode.value = mode;
   mediaSearch.value = '';
@@ -327,7 +446,30 @@ function goBack() {
   router.push(listRoute.value);
 }
 
+function handleGlobalShortcut(event: KeyboardEvent) {
+  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
+    event.preventDefault();
+    saveContent();
+  }
+}
+
+function handleBeforeUnload(event: BeforeUnloadEvent) {
+  if (!dirty.value) return;
+  event.preventDefault();
+  event.returnValue = '';
+}
+
 watch([() => props.kind, () => route.params.id], initializeEditor, { immediate: true });
+
+onMounted(() => {
+  window.addEventListener('keydown', handleGlobalShortcut);
+  window.addEventListener('beforeunload', handleBeforeUnload);
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', handleGlobalShortcut);
+  window.removeEventListener('beforeunload', handleBeforeUnload);
+});
 
 onBeforeRouteLeave(() => {
   if (!allowLeave && dirty.value && !window.confirm(t('editor.unsavedConfirm'))) return false;
@@ -337,57 +479,117 @@ onBeforeRouteLeave(() => {
 </script>
 
 <template>
-  <section class="content-editor-view">
+  <section class="content-editor-view" :class="{ 'is-sidebar-collapsed': sidebarCollapsed }">
     <header class="editor-view-header">
       <div class="editor-heading-group">
         <NButton quaternary circle class="editor-back" :aria-label="t('editor.back')" :title="t('editor.back')" @click="goBack">
           <template #icon><NIcon><ArrowLeft /></NIcon></template>
         </NButton>
-        <div>
+        <div class="editor-heading-copy">
           <div class="editor-title-line">
             <h1>{{ pageTitle }}</h1>
-            <NTag v-if="dirty" size="small" :bordered="false" type="warning">{{ t('editor.unsaved') }}</NTag>
+            <NTag size="small" :bordered="false" :type="statusMeta.type">{{ statusMeta.label }}</NTag>
           </div>
           <p>{{ isPost ? t('editor.postEyebrow') : t('editor.pageEyebrow') }}</p>
         </div>
       </div>
+
       <div class="editor-header-actions">
-        <NButton @click="goBack">{{ t('content.cancel') }}</NButton>
-        <NButton type="primary" :loading="saving" :disabled="loading || !form.title.trim()" @click="saveContent">
-          <template #icon><NIcon><Save /></NIcon></template>
-          {{ isEditing ? t('editor.saveChanges') : t('editor.create') }}
-        </NButton>
+        <NTooltip v-if="liveUrl" trigger="hover">
+          <template #trigger>
+            <NButton tag="a" :href="liveUrl" target="_blank" rel="noopener noreferrer" quaternary circle :aria-label="t('editor.viewLive')">
+              <template #icon><NIcon><ExternalLink /></NIcon></template>
+            </NButton>
+          </template>
+          {{ t('editor.viewLive') }}
+        </NTooltip>
+
+        <NTooltip trigger="hover">
+          <template #trigger>
+            <NButton
+              quaternary
+              circle
+              class="editor-sidebar-toggle"
+              :type="sidebarCollapsed ? 'default' : 'primary'"
+              :aria-label="t('editor.toggleSidebar')"
+              @click="sidebarCollapsed = !sidebarCollapsed"
+            >
+              <template #icon><NIcon><PanelRight /></NIcon></template>
+            </NButton>
+          </template>
+          {{ t('editor.toggleSidebar') }}
+        </NTooltip>
       </div>
     </header>
 
     <NSpin :show="loading">
       <NForm v-if="!loading" :model="form" label-placement="top" @submit.prevent="saveContent">
         <div class="editor-layout">
-          <main class="editor-main-surface">
-            <NFormItem :label="t('editor.title')" required>
-              <NInput v-model:value="form.title" size="large" class="editor-title-input" :placeholder="t(isPost ? 'editor.postTitlePlaceholder' : 'editor.pageTitlePlaceholder')" />
-            </NFormItem>
-            <NFormItem :label="t('editor.slug')">
-              <div class="editor-slug-field">
-                <span>/</span>
-                <NInput v-model:value="form.slug" :placeholder="t('editor.slugPlaceholder')" />
+          <main class="editor-main-column">
+            <div class="editor-document-surface">
+              <div class="editor-document-head">
+                <input
+                  v-model="form.title"
+                  type="text"
+                  class="editor-document-title"
+                  :placeholder="t(isPost ? 'editor.postTitlePlaceholder' : 'editor.pageTitlePlaceholder')"
+                  :aria-label="t('editor.title')"
+                  required
+                />
+                <label class="editor-permalink-row">
+                  <span class="editor-permalink-label">{{ t('editor.slug') }}</span>
+                  <span class="editor-permalink-prefix">/</span>
+                  <input
+                    v-model="form.slug"
+                    type="text"
+                    class="editor-permalink-input"
+                    :placeholder="t('editor.slugPlaceholder')"
+                  />
+                </label>
               </div>
-            </NFormItem>
-            <NFormItem :label="t('editor.content')">
-              <MarkdownEditor
-                ref="markdownEditor"
-                v-model="form.content"
-                :placeholder="t(isPost ? 'editor.postContentPlaceholder' : 'editor.pageContentPlaceholder')"
-                :allow-media="isPost"
-                @request-media="openMedia('content')"
+
+              <div class="editor-canvas-wrap">
+                <MarkdownEditor
+                  ref="markdownEditor"
+                  v-model="form.content"
+                  :placeholder="t(isPost ? 'editor.postContentPlaceholder' : 'editor.pageContentPlaceholder')"
+                  :allow-media="true"
+                  :uploading="mediaUploading"
+                  @request-media="openMedia('content')"
+                  @upload-files="handleEditorImageUpload"
+                />
+              </div>
+            </div>
+
+            <section class="editor-excerpt-surface">
+              <div class="editor-excerpt-head">
+                <div>
+                  <h2>{{ t('editor.excerpt') }}</h2>
+                  <p>{{ t('editor.excerptHint') }}</p>
+                </div>
+                <div class="editor-excerpt-actions">
+                  <span class="editor-excerpt-count">{{ t('editor.characters').replace('{count}', String(excerptLength)) }}</span>
+                  <NButton
+                    size="small"
+                    secondary
+                    :disabled="!form.content.trim()"
+                    @click="fillExcerptFromContent"
+                  >
+                    <template #icon><NIcon><Sparkles /></NIcon></template>
+                    {{ t('editor.excerptAutoFill') }}
+                  </NButton>
+                </div>
+              </div>
+              <NInput
+                v-model:value="form.excerpt"
+                type="textarea"
+                :autosize="{ minRows: 3, maxRows: 6 }"
+                :placeholder="t('editor.excerptPlaceholder')"
               />
-            </NFormItem>
-            <NFormItem :label="t('editor.excerpt')">
-              <NInput v-model:value="form.excerpt" type="textarea" :rows="4" :placeholder="t('editor.excerptPlaceholder')" />
-            </NFormItem>
+            </section>
           </main>
 
-          <aside class="editor-sidebar-surface">
+          <aside v-show="!sidebarCollapsed" class="editor-sidebar-surface">
             <section class="editor-sidebar-section">
               <h2>{{ t('editor.publishing') }}</h2>
               <NFormItem :label="t('editor.status')">
@@ -449,6 +651,10 @@ onBeforeRouteLeave(() => {
                   <template #icon><NIcon><X /></NIcon></template>
                 </NButton>
               </div>
+              <button v-else type="button" class="editor-featured-empty" @click="openMedia('featured')">
+                <NIcon :size="22"><ImageIcon /></NIcon>
+                <span>{{ t('editor.featuredEmptyHint') }}</span>
+              </button>
               <NInput v-model:value="form.featuredImageUrl" :placeholder="t('editor.imageUrlPlaceholder')" :input-props="{ type: 'url' }" />
               <NButton secondary class="editor-media-button" @click="openMedia('featured')">
                 <template #icon><NIcon><ImageIcon /></NIcon></template>
@@ -457,8 +663,33 @@ onBeforeRouteLeave(() => {
             </section>
           </aside>
         </div>
+
+        <footer class="editor-actionbar">
+          <div class="editor-actionbar-status">
+            <NTag v-if="dirty" size="small" :bordered="false" type="warning">{{ t('editor.unsaved') }}</NTag>
+            <span v-else-if="lastSavedTime" class="editor-saved-time">
+              {{ t('editor.savedAt').replace('{time}', lastSavedTime) }}
+            </span>
+            <span v-else class="editor-actionbar-hint">{{ t('editor.saved') }}</span>
+          </div>
+          <div class="editor-actionbar-buttons">
+            <NButton @click="goBack">{{ t('content.cancel') }}</NButton>
+            <NButton type="primary" :loading="saving" :disabled="loading || !form.title.trim()" @click="saveContent">
+              <template #icon><NIcon><Save /></NIcon></template>
+              {{ isEditing ? t('editor.saveChanges') : t('editor.create') }}
+            </NButton>
+          </div>
+        </footer>
       </NForm>
     </NSpin>
+
+    <input
+      ref="mediaFileInput"
+      type="file"
+      accept="image/*"
+      class="editor-hidden-file-input"
+      @change="handleDrawerFileSelect"
+    />
 
     <NDrawer v-model:show="mediaOpen" placement="right" width="min(720px, 100vw)">
       <NDrawerContent :title="mediaMode === 'featured' ? t('editor.chooseFeatured') : t('editor.insertMedia')" closable :native-scrollbar="false">
@@ -467,9 +698,13 @@ onBeforeRouteLeave(() => {
             <template #prefix><NIcon><Search /></NIcon></template>
           </NInput>
           <NButton secondary :loading="mediaLoading" @click="loadMedia">{{ t('editor.search') }}</NButton>
+          <NButton type="primary" secondary :loading="mediaUploading" @click="triggerMediaUpload">
+            <template #icon><NIcon><UploadCloud /></NIcon></template>
+            {{ t('editor.uploadNow') }}
+          </NButton>
           <span>{{ t('media.total').replace('{count}', String(mediaTotal)) }}</span>
         </div>
-        <NSpin :show="mediaLoading">
+        <NSpin :show="mediaLoading || mediaUploading">
           <div v-if="mediaItems.length" class="editor-media-grid">
             <button v-for="item in mediaItems" :key="item.id" type="button" class="editor-media-item" @click="chooseMedia(item)">
               <img :src="item.source_url" :alt="item.alt_text || mediaTitle(item)" loading="lazy" />

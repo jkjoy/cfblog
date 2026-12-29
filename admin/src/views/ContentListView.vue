@@ -1,10 +1,9 @@
 <script setup lang="ts">
 import {
   Edit3,
+  ExternalLink,
   Eye,
   FilePlus2,
-  FileText,
-  Files,
   MessageSquare,
   Pin,
   RotateCcw,
@@ -20,6 +19,7 @@ import {
   NSelect,
   NSpin,
   NTag,
+  NTooltip,
   useMessage,
 } from 'naive-ui';
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
@@ -64,7 +64,6 @@ let requestVersion = 0;
 
 const isPosts = computed(() => props.kind === 'posts');
 const title = computed(() => t(isPosts.value ? 'content.postsTitle' : 'content.pagesTitle'));
-const description = computed(() => t(isPosts.value ? 'content.postsDescription' : 'content.pagesDescription'));
 const statusOptions = computed(() => [
   { label: t('content.statusAll'), value: 'all' },
   { label: t('content.statusPublish'), value: 'publish' },
@@ -102,12 +101,18 @@ function statusType(value: string): 'success' | 'warning' | 'info' | 'error' | '
   return 'default';
 }
 
-function formatDate(value: string) {
+function formatDate(value: string, compact = false) {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return '-';
+  const sameYear = date.getFullYear() === new Date().getFullYear();
+  if (compact) {
+    return new Intl.DateTimeFormat(isChinese.value ? 'zh-CN' : 'en-US', sameYear
+      ? { month: 'numeric', day: 'numeric' }
+      : { year: '2-digit', month: 'numeric', day: 'numeric' }).format(date);
+  }
   return new Intl.DateTimeFormat(isChinese.value ? 'zh-CN' : 'en-US', {
     year: 'numeric',
-    month: 'short',
+    month: '2-digit',
     day: '2-digit',
   }).format(date);
 }
@@ -188,10 +193,9 @@ onBeforeUnmount(() => clearTimeout(searchTimer));
 <template>
   <section class="content-list-view">
     <header class="view-header content-view-header">
-      <div>
-        <p class="view-eyebrow">{{ t('content.manage') }}</p>
+      <div class="content-header-title">
         <h1>{{ title }}</h1>
-        <p class="view-description">{{ description }}</p>
+        <span class="content-total-pill">{{ total }}</span>
       </div>
       <NButton type="primary" @click="openEditor()">
         <template #icon><NIcon><FilePlus2 /></NIcon></template>
@@ -200,18 +204,39 @@ onBeforeUnmount(() => clearTimeout(searchTimer));
     </header>
 
     <div class="content-toolbar">
-      <NInput
-        v-model:value="search"
-        clearable
-        :placeholder="t('content.searchPlaceholder')"
-        :input-props="{ type: 'search', autocomplete: 'off' }"
-        @input="handleSearchInput"
-        @clear="handleSearchInput"
-      >
-        <template #prefix><NIcon><Search /></NIcon></template>
-      </NInput>
-      <NSelect v-model:value="status" :options="statusOptions" :aria-label="t('content.filterStatus')" />
-      <span class="content-count">{{ t('content.total').replace('{count}', String(total)) }}</span>
+      <div class="content-status-pills" role="tablist" :aria-label="t('content.filterStatus')">
+        <button
+          v-for="opt in statusOptions"
+          :key="opt.value"
+          type="button"
+          role="tab"
+          class="content-status-pill"
+          :class="{ active: status === opt.value }"
+          :aria-selected="status === opt.value"
+          @click="status = opt.value"
+        >
+          {{ opt.label }}
+        </button>
+      </div>
+      <div class="content-toolbar-controls">
+        <NInput
+          v-model:value="search"
+          clearable
+          class="content-search-input"
+          :placeholder="t('content.searchPlaceholder')"
+          :input-props="{ type: 'search', autocomplete: 'off' }"
+          @input="handleSearchInput"
+          @clear="handleSearchInput"
+        >
+          <template #prefix><NIcon><Search /></NIcon></template>
+        </NInput>
+        <NSelect
+          v-model:value="status"
+          class="content-status-select"
+          :options="statusOptions"
+          :aria-label="t('content.filterStatus')"
+        />
+      </div>
     </div>
 
     <NSpin :show="loading">
@@ -221,55 +246,90 @@ onBeforeUnmount(() => clearTimeout(searchTimer));
           <span>{{ t('content.statusColumn') }}</span>
           <span>{{ isPosts ? t('content.performanceColumn') : t('content.detailsColumn') }}</span>
           <span>{{ t('content.modifiedColumn') }}</span>
-          <span>{{ t('content.actionsColumn') }}</span>
+          <span class="content-head-actions">{{ t('content.actionsColumn') }}</span>
         </div>
 
         <article v-for="item in items" :key="item.id" class="content-row">
           <div class="content-title-cell">
-            <component :is="isPosts ? FileText : Files" :size="18" stroke-width="1.8" />
-            <div>
-              <div class="content-title-line">
-                <a
-                  v-if="isPosts && item.status === 'publish'"
-                  class="content-title-link"
-                  :href="`/${encodeURIComponent(item.slug)}`"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                >
-                  <strong>{{ item.title.rendered || t('content.untitled') }}</strong>
-                </a>
-                <strong v-else>{{ item.title.rendered || t('content.untitled') }}</strong>
-                <NTag v-if="isPosts && item.sticky" class="content-sticky-tag" size="small" type="warning" :bordered="false">
-                  <template #icon><NIcon><Pin /></NIcon></template>
-                  {{ t('content.sticky') }}
-                </NTag>
-              </div>
-              <small>/{{ item.slug }}</small>
+            <div class="content-title-line">
+              <span v-if="isPosts && item.sticky" class="content-sticky-badge" :title="t('content.sticky')">
+                <Pin :size="13" />
+              </span>
+              <button
+                v-if="item.status !== 'trash'"
+                type="button"
+                class="content-title-button"
+                @click="openEditor(item.id)"
+              >
+                {{ item.title.rendered || t('content.untitled') }}
+              </button>
+              <strong v-else class="content-title-static">
+                {{ item.title.rendered || t('content.untitled') }}
+              </strong>
             </div>
+            <small class="content-slug-line">/{{ item.slug }}</small>
           </div>
+
           <div class="content-status-cell">
             <NTag size="small" :type="statusType(item.status)" :bordered="false">
               {{ statusLabel(item.status) }}
             </NTag>
           </div>
-          <div class="content-detail-cell">
-            <template v-if="isPosts">
-              <span><Eye :size="15" />{{ item.view_count || 0 }}</span>
-              <span><MessageSquare :size="15" />{{ item.comment_count || 0 }}</span>
-            </template>
-            <template v-else>
-              <span>{{ item.author_name || t('content.unknownAuthor') }}</span>
-              <span>{{ t('content.comments') }}: {{ statusLabel(item.comment_status || '') }}</span>
-            </template>
+
+          <div class="content-meta-group">
+            <time class="content-date-compact" :datetime="item.modified || item.date">
+              {{ formatDate(item.modified || item.date, true) }}
+            </time>
+            <div class="content-detail-cell">
+              <template v-if="isPosts">
+                <span :title="t('content.performanceColumn')"><Eye :size="13" />{{ item.view_count || 0 }}</span>
+                <span :title="t('content.comments')"><MessageSquare :size="13" />{{ item.comment_count || 0 }}</span>
+              </template>
+              <template v-else>
+                <span>{{ item.author_name || t('content.unknownAuthor') }}</span>
+              </template>
+            </div>
           </div>
+
           <time class="content-date-cell" :datetime="item.modified || item.date">
             {{ formatDate(item.modified || item.date) }}
           </time>
+
           <div class="content-actions-cell">
-            <NButton v-if="item.status !== 'trash'" quaternary size="small" class="content-action" @click="openEditor(item.id)">
-              <template #icon><NIcon><Edit3 /></NIcon></template>
+            <NTooltip v-if="item.status === 'publish' && item.slug" trigger="hover">
+              <template #trigger>
+                <NButton
+                  tag="a"
+                  :href="`/${encodeURIComponent(item.slug)}`"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  quaternary
+                  circle
+                  size="small"
+                  class="content-action"
+                  :aria-label="t('editor.viewLive')"
+                >
+                  <template #icon><NIcon><ExternalLink /></NIcon></template>
+                </NButton>
+              </template>
+              {{ t('editor.viewLive') }}
+            </NTooltip>
+
+            <NTooltip v-if="item.status !== 'trash'" trigger="hover">
+              <template #trigger>
+                <NButton
+                  quaternary
+                  circle
+                  size="small"
+                  class="content-action"
+                  :aria-label="t('content.edit')"
+                  @click="openEditor(item.id)"
+                >
+                  <template #icon><NIcon><Edit3 /></NIcon></template>
+                </NButton>
+              </template>
               {{ t('content.edit') }}
-            </NButton>
+            </NTooltip>
 
             <NPopconfirm
               v-if="item.status !== 'trash'"
@@ -278,18 +338,38 @@ onBeforeUnmount(() => clearTimeout(searchTimer));
               @positive-click="mutateItem(item, 'trash')"
             >
               <template #trigger>
-                <NButton quaternary size="small" type="error" class="content-action" :loading="actionId === item.id">
+                <NButton
+                  quaternary
+                  circle
+                  size="small"
+                  type="error"
+                  class="content-action"
+                  :loading="actionId === item.id"
+                  :aria-label="t('content.trash')"
+                  :title="t('content.trash')"
+                >
                   <template #icon><NIcon><Trash2 /></NIcon></template>
-                  {{ t('content.trash') }}
                 </NButton>
               </template>
               {{ t('content.trashConfirm') }}
             </NPopconfirm>
 
-            <NButton v-if="item.status === 'trash'" quaternary size="small" class="content-action" :loading="actionId === item.id" @click="mutateItem(item, 'restore')">
-              <template #icon><NIcon><RotateCcw /></NIcon></template>
+            <NTooltip v-if="item.status === 'trash'" trigger="hover">
+              <template #trigger>
+                <NButton
+                  quaternary
+                  circle
+                  size="small"
+                  class="content-action"
+                  :loading="actionId === item.id"
+                  :aria-label="t('content.restore')"
+                  @click="mutateItem(item, 'restore')"
+                >
+                  <template #icon><NIcon><RotateCcw /></NIcon></template>
+                </NButton>
+              </template>
               {{ t('content.restore') }}
-            </NButton>
+            </NTooltip>
 
             <NPopconfirm
               v-if="item.status === 'trash'"
@@ -298,9 +378,17 @@ onBeforeUnmount(() => clearTimeout(searchTimer));
               @positive-click="mutateItem(item, 'delete')"
             >
               <template #trigger>
-                <NButton quaternary size="small" type="error" class="content-action" :loading="actionId === item.id">
+                <NButton
+                  quaternary
+                  circle
+                  size="small"
+                  type="error"
+                  class="content-action"
+                  :loading="actionId === item.id"
+                  :aria-label="t('content.deleteForever')"
+                  :title="t('content.deleteForever')"
+                >
                   <template #icon><NIcon><Trash2 /></NIcon></template>
-                  {{ t('content.deleteForever') }}
                 </NButton>
               </template>
               {{ t('content.deleteConfirm') }}
