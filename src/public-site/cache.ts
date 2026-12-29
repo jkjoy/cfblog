@@ -6,7 +6,7 @@ import { clearSettingsCache, getSiteSettings, normalizeBaseUrl } from '../utils'
 // instead of KV whose free tier only allows 1,000 writes per day.
 // Every key embeds a version stored in site_settings; bumping it invalidates all colos at once.
 export const PUBLIC_CACHE_VERSION_SETTING = 'public_cache_version';
-export const PUBLIC_ASSET_VERSION = 'v5';
+export const PUBLIC_ASSET_VERSION = 'v6';
 export const PUBLIC_COMMON_CACHE_TTL_SECONDS = 3600;
 export const PUBLIC_RSS_CACHE_TTL_SECONDS = 3600;
 export const PUBLIC_SITEMAP_CACHE_TTL_SECONDS = 21600;

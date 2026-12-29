@@ -845,6 +845,7 @@ async function renderContentBySlug(c: AppContext): Promise<Response> {
     ]);
 
     const articleCommentFormId = `post-comment-form-${detail.id}`;
+    const totalCommentCount = countCommentNodes(comments);
     const articleMain = `
       <article class="vh-article-main vh-animation vh-animation-init">
         <header>
@@ -885,10 +886,12 @@ async function renderContentBySlug(c: AppContext): Promise<Response> {
           </section>
         </main>
         <footer>
-          <section class="vh-page">
-            <section class="vh-page-section">
-              <h2>继续阅读</h2>
-              <p>${related.length ? '从同类主题中继续往下读。' : '还没有更多相关文章。'}</p>
+          <section class="vh-page vh-article-footer">
+            <section class="vh-page-section vh-related-section">
+              <header class="vh-section-heading">
+                <h2>继续阅读</h2>
+                <p>${related.length ? '从同类主题中继续往下读。' : '还没有更多相关文章。'}</p>
+              </header>
               ${
                 related.length
                   ? `<div class="vh-related-grid">${related
@@ -904,24 +907,50 @@ async function renderContentBySlug(c: AppContext): Promise<Response> {
                   : ''
               }
             </section>
-            <section class="vh-page-section" id="comments">
-              <h2>评论</h2>
-              <p></p>
-              ${
-                comments.length
-                  ? comments.map((item) => renderCommentTree(item, false, articleCommentFormId)).join('')
-                  : '<article class="vh-comment-item"><div class="comment-content">暂时还没有评论，欢迎留下第一条。</div></article>'
-              }
-            </section>
-            <section class="vh-page-section">
-              <h2>发表评论</h2>
-              <p>雁过留声，人过留名</p>
-              ${renderCommentForm({
-                formId: articleCommentFormId,
-                id: detail.id,
-                kind: 'post',
-                turnstileSiteKey: common.site.commentTurnstileEnabled ? common.site.commentTurnstileSiteKey : '',
-              })}
+            <section class="vh-page-section vh-comments-section" id="comments">
+              <header class="vh-comments-header">
+                <div class="vh-comments-title-group">
+                  <h2>评论</h2>
+                  <span class="vh-comments-count" aria-label="共 ${totalCommentCount} 条评论">${totalCommentCount}</span>
+                </div>
+                <a
+                  class="vh-comments-jump"
+                  href="#${escapeAttribute(articleCommentFormId)}"
+                  data-comment-jump="${escapeAttribute(articleCommentFormId)}"
+                >
+                  ${renderIcon('pen')}
+                  <span>写评论</span>
+                </a>
+              </header>
+              <div class="vh-comment-list">
+                ${
+                  comments.length
+                    ? comments
+                        .map((item) =>
+                          renderCommentTree(item, {
+                            formId: articleCommentFormId,
+                            idPrefix: 'comment',
+                          }),
+                        )
+                        .join('')
+                    : `<div class="vh-comment-empty">
+                        ${renderIcon('talking')}
+                        <p>暂时还没有评论，欢迎留下第一条看法。</p>
+                      </div>`
+                }
+              </div>
+              <div class="vh-comment-composer">
+                <div class="vh-comment-composer-head">
+                  <h3>发表评论</h3>
+                  <p>雁过留声，人过留名</p>
+                </div>
+                ${renderCommentForm({
+                  formId: articleCommentFormId,
+                  id: detail.id,
+                  kind: 'post',
+                  turnstileSiteKey: common.site.commentTurnstileEnabled ? common.site.commentTurnstileSiteKey : '',
+                })}
+              </div>
             </section>
           </section>
         </footer>
@@ -2392,8 +2421,18 @@ function renderMomentItem(item: MomentItem, turnstileSiteKey = ''): string {
     : '';
   const formId = `moment-comment-form-${item.id}`;
   const commentList = item.comments.length
-    ? item.comments.map((comment) => renderMomentCommentTree(comment, false, formId)).join('')
-    : '<article class="vh-comment-item"><div class="comment-content">还没有评论，欢迎留言。</div></article>';
+    ? item.comments
+        .map((comment) =>
+          renderCommentTree(comment, {
+            formId,
+            idPrefix: 'moment-comment',
+          }),
+        )
+        .join('')
+    : `<div class="vh-comment-empty is-compact">
+        ${renderIcon('talking')}
+        <p>还没有评论，欢迎留言。</p>
+      </div>`;
 
   return `
     <article class="moment-entry" data-moment-entry>
@@ -2426,7 +2465,7 @@ function renderMomentItem(item: MomentItem, turnstileSiteKey = ''): string {
         </button>
       </footer>
       <section class="moment-interactions is-collapsed" data-moment-interactions data-moment-id="${item.id}">
-        <div class="moment-comment-list">${commentList}</div>
+        <div class="vh-comment-list vh-comment-list--compact moment-comment-list">${commentList}</div>
         ${renderCommentForm({
           formId,
           id: item.id,
@@ -2438,93 +2477,80 @@ function renderMomentItem(item: MomentItem, turnstileSiteKey = ''): string {
   `;
 }
 
-function renderCommentTree(
-  node: CommentNode,
-  nested = false,
-  formId = 'post-comment-form',
-): string {
-  const authorNameMarkup = node.authorUrl
-    ? `<a class="comment-author-link" href="${escapeAttribute(node.authorUrl)}" target="_blank" rel="noopener noreferrer"><strong>${escapeHtml(node.authorName)}</strong></a>`
-    : `<strong class="comment-author-link">${escapeHtml(node.authorName)}</strong>`;
-
-  return `
-    <article class="vh-comment-item ${nested ? 'child' : ''}">
-      <div class="comment-head">
-        <div class="comment-author">
-          <img src="${escapeAttribute(node.avatarUrl)}" alt="${escapeAttribute(node.authorName)}" loading="lazy" decoding="async">
-          <div class="comment-author-meta">
-            <div class="comment-author-name-row">
-              ${authorNameMarkup}
-              ${node.isAdminAuthor ? '<span class="comment-author-badge">博主</span>' : ''}
-            </div>
-          </div>
-        </div>
-        <time datetime="${escapeAttribute(node.createdAt)}">${escapeHtml(node.dateLabel)}</time>
-      </div>
-      <div class="comment-content">${node.contentHtml}</div>
-      <div class="comment-actions">
-        <button
-          type="button"
-          class="comment-reply-button"
-          data-comment-reply
-          data-comment-form-target="${escapeAttribute(formId)}"
-          data-comment-id="${node.id}"
-          data-comment-author="${escapeAttribute(node.authorName)}"
-        >
-          回复
-        </button>
-      </div>
-      ${
-        node.children.length
-          ? `<div class="comment-children">${node.children
-              .map((child) => renderCommentTree(child, true, formId))
-              .join('')}</div>`
-          : ''
-      }
-    </article>
-  `;
+function countCommentNodes(nodes: ReadonlyArray<{ children: ReadonlyArray<any> }>): number {
+  let total = 0;
+  for (const node of nodes) {
+    total += 1 + countCommentNodes(node.children || []);
+  }
+  return total;
 }
 
-function renderMomentCommentTree(
-  node: MomentCommentNode,
-  nested = false,
-  formId = 'moment-comment-form',
+function renderCommentTree(
+  node: CommentNode | MomentCommentNode,
+  options?: {
+    depth?: number;
+    formId?: string;
+    idPrefix?: string;
+    parentAuthorName?: string;
+  },
 ): string {
+  const depth = options?.depth ?? 0;
+  const formId = options?.formId || 'post-comment-form';
+  const idPrefix = options?.idPrefix || 'comment';
+  const parentAuthorName = options?.parentAuthorName || '';
   const authorNameMarkup = node.authorUrl
     ? `<a class="comment-author-link" href="${escapeAttribute(node.authorUrl)}" target="_blank" rel="noopener noreferrer"><strong>${escapeHtml(node.authorName)}</strong></a>`
     : `<strong class="comment-author-link">${escapeHtml(node.authorName)}</strong>`;
 
   return `
-    <article class="vh-comment-item ${nested ? 'child' : ''}" id="moment-comment-${node.id}">
-      <div class="comment-head">
-        <div class="comment-author">
+    <article class="vh-comment-item${depth > 0 ? ' child' : ''}${depth >= 2 ? ' is-deep' : ''}" id="${escapeAttribute(
+      `${idPrefix}-${node.id}`,
+    )}">
+      <div class="comment-card">
+        <div class="comment-avatar">
           <img src="${escapeAttribute(node.avatarUrl)}" alt="${escapeAttribute(node.authorName)}" loading="lazy" decoding="async">
-          <div class="comment-author-meta">
-            <div class="comment-author-name-row">
-              ${authorNameMarkup}
-              ${node.isAdminAuthor ? '<span class="comment-author-badge">博主</span>' : ''}
-            </div>
-          </div>
         </div>
-        <time datetime="${escapeAttribute(node.createdAt)}">${escapeHtml(node.dateLabel)}</time>
-      </div>
-      <div class="comment-content">${node.contentHtml}</div>
-      <div class="comment-actions">
-        <button
-          type="button"
-          class="comment-reply-button"
-          data-comment-reply
-          data-comment-form-target="${escapeAttribute(formId)}"
-          data-comment-id="${node.id}"
-          data-comment-author="${escapeAttribute(node.authorName)}"
-        >
-          回复
-        </button>
+        <div class="comment-main">
+          <div class="comment-head">
+            <div class="comment-author-meta">
+              <div class="comment-author-name-row">
+                ${authorNameMarkup}
+                ${node.isAdminAuthor ? '<span class="comment-author-badge">博主</span>' : ''}
+                ${
+                  parentAuthorName
+                    ? `<span class="comment-reply-target">回复 <em>@${escapeHtml(parentAuthorName)}</em></span>`
+                    : ''
+                }
+              </div>
+              <time datetime="${escapeAttribute(node.createdAt)}">${escapeHtml(node.dateLabel)}</time>
+            </div>
+            <button
+              type="button"
+              class="comment-reply-button"
+              data-comment-reply
+              data-comment-form-target="${escapeAttribute(formId)}"
+              data-comment-id="${node.id}"
+              data-comment-author="${escapeAttribute(node.authorName)}"
+              aria-label="回复 ${escapeAttribute(node.authorName)}"
+            >
+              ${renderIcon('reply')}
+              <span>回复</span>
+            </button>
+          </div>
+          <div class="comment-content">${node.contentHtml}</div>
+        </div>
       </div>
       ${
         node.children.length
           ? `<div class="comment-children">${node.children
-              .map((child) => renderMomentCommentTree(child, true, formId))
+              .map((child) =>
+                renderCommentTree(child, {
+                  depth: depth + 1,
+                  formId,
+                  idPrefix,
+                  parentAuthorName: node.authorName,
+                }),
+              )
               .join('')}</div>`
           : ''
       }
@@ -2538,31 +2564,35 @@ function renderCommentForm(input: {
   kind: 'moment' | 'post';
   turnstileSiteKey?: string;
 }): string {
+  const isCompact = input.kind === 'moment';
   return `
     <form
       id="${escapeAttribute(input.formId)}"
-      class="vh-comment-form"
+      class="vh-comment-form${isCompact ? ' is-compact' : ''}"
       data-comment-form
       data-comment-kind="${input.kind}"
       ${input.kind === 'post' ? `data-post-id="${input.id}"` : `data-moment-id="${input.id}"`}
     >
       <div class="comment-form-meta is-hidden" data-comment-reply-meta>
-        <span data-comment-reply-text>正在回复</span>
-        <button type="button" data-comment-reply-cancel>取消回复</button>
+        <span class="comment-form-reply-label">
+          ${renderIcon('reply')}
+          <span data-comment-reply-text>正在回复</span>
+        </span>
+        <button type="button" class="comment-reply-cancel" data-comment-reply-cancel>取消回复</button>
       </div>
       <input type="hidden" name="parent" value="0" data-comment-parent>
       <div class="vh-form-grid">
-        <label>
-          <span>昵称</span>
-          <input name="author_name" type="text" required placeholder="你的名字">
+        <label class="vh-form-field">
+          <span class="vh-form-label">昵称 <em>*</em></span>
+          <input name="author_name" type="text" required autocomplete="name" placeholder="你的称呼">
         </label>
-        <label>
-          <span>邮箱</span>
-          <input name="author_email" type="email" required placeholder="you@example.com">
+        <label class="vh-form-field">
+          <span class="vh-form-label">邮箱 <em>*</em></span>
+          <input name="author_email" type="email" required autocomplete="email" placeholder="you@example.com">
         </label>
-        <label>
-          <span>网址（可选）</span>
-          <input name="author_url" type="url" placeholder="https://example.com">
+        <label class="vh-form-field">
+          <span class="vh-form-label">网址 <small>选填</small></span>
+          <input name="author_url" type="url" autocomplete="url" placeholder="https://example.com">
         </label>
       </div>
       <input
@@ -2570,12 +2600,17 @@ function renderCommentForm(input: {
         type="text"
         tabindex="-1"
         autocomplete="off"
-        style="position:absolute;left:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;"
+        class="vh-comment-honeypot"
         aria-hidden="true"
       >
-      <label>
-        <span>评论内容</span>
-        <textarea name="content" required placeholder="写下你的看法…"></textarea>
+      <label class="vh-form-field vh-form-field--content">
+        <span class="vh-form-label">评论内容 <em>*</em></span>
+        <textarea
+          name="content"
+          required
+          rows="${isCompact ? '3' : '4'}"
+          placeholder="${isCompact ? '写下这条动态的留言…' : '写下你的想法，支持换行…'}"
+        ></textarea>
       </label>
       ${
         input.turnstileSiteKey
@@ -2587,8 +2622,13 @@ function renderCommentForm(input: {
           : ''
       }
       <div class="comment-form-actions">
-        <button type="submit">提交评论</button>
-        <span class="status-message" data-comment-status></span>
+        <div class="comment-form-feedback">
+          <span class="comment-form-hint">邮箱仅用于头像展示与回复通知，不会公开。</span>
+          <span class="status-message" data-comment-status role="status" aria-live="polite"></span>
+        </div>
+        <button type="submit" class="comment-submit-button" data-comment-submit>
+          <span>${isCompact ? '发送评论' : '发表评论'}</span>
+        </button>
       </div>
     </form>
   `;
@@ -2872,6 +2912,8 @@ function renderIcon(name: string): string {
       return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2v4"></path><path d="M16 2v4"></path><rect x="3" y="4" width="18" height="18" rx="2"></rect><path d="M3 10h18"></path></svg>';
     case 'clock':
       return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3 2"></path></svg>';
+    case 'reply':
+      return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14l-4 -4l4 -4"></path><path d="M5 10h11a4 4 0 1 1 0 8h-1"></path></svg>';
     case 'pen':
       return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"></path><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1l1-4z"></path></svg>';
     case 'category':

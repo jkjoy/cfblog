@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import app from '../src/index';
 import { generateToken } from '../src/auth';
 import { fetchDashboardStats } from '../admin/src/api/dashboard';
-import { buildEdgeCacheRequest } from '../src/public-site/cache';
+import { buildEdgeCacheRequest, PUBLIC_ASSET_VERSION } from '../src/public-site/cache';
 import {
   buildMediaPublicUrl,
   clearSettingsCache,
@@ -192,8 +192,8 @@ describe('v2.1.0 request reduction, caching, and media CDN', () => {
     expect(homeRes.headers.get('cache-control')).toContain('public, max-age=60');
     const html = await homeRes.text();
     expect(html).not.toContain('data-vh-lz-src');
-    expect(html).toContain('/_cfblog/style.css?v=v5');
-    expect(html).toContain('/_cfblog/app.js?v=v5');
+    expect(html).toContain(`/_cfblog/style.css?v=${PUBLIC_ASSET_VERSION}`);
+    expect(html).toContain(`/_cfblog/app.js?v=${PUBLIC_ASSET_VERSION}`);
 
     const authedHomeRes = await app.request(
       'https://blog.example/',

@@ -554,6 +554,25 @@
     }
   }
 
+  const commentJumpLinks = Array.from(document.querySelectorAll('[data-comment-jump]'));
+  commentJumpLinks.forEach((link) => {
+    link.addEventListener('click', (event) => {
+      const targetId = String(link.getAttribute('data-comment-jump') || '');
+      const targetForm = targetId ? document.getElementById(targetId) : null;
+      if (!(targetForm instanceof HTMLFormElement)) {
+        return;
+      }
+      event.preventDefault();
+      targetForm.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      const textarea = targetForm.querySelector('textarea[name="content"]');
+      window.setTimeout(() => {
+        if (textarea instanceof HTMLTextAreaElement) {
+          textarea.focus({ preventScroll: true });
+        }
+      }, 240);
+    });
+  });
+
   const commentForms = Array.from(document.querySelectorAll('[data-comment-form]'));
   commentForms.forEach((commentForm) => {
     if (!(commentForm instanceof HTMLFormElement)) {
@@ -566,10 +585,23 @@
     const replyMeta = commentForm.querySelector('[data-comment-reply-meta]');
     const replyText = commentForm.querySelector('[data-comment-reply-text]');
     const replyCancel = commentForm.querySelector('[data-comment-reply-cancel]');
+    const submitButton = commentForm.querySelector('[data-comment-submit]');
+    const submitLabel = submitButton?.querySelector('span') || submitButton;
+    const defaultSubmitText = String(submitLabel?.textContent || '提交评论');
     const replyButtons = Array.from(
       document.querySelectorAll('[data-comment-reply][data-comment-form-target="' + formId + '"]'),
     );
     const commentTextarea = commentForm.querySelector('textarea[name="content"]');
+
+    const setSubmitting = (submitting) => {
+      if (submitButton instanceof HTMLButtonElement) {
+        submitButton.disabled = submitting;
+        submitButton.setAttribute('aria-busy', submitting ? 'true' : 'false');
+      }
+      if (submitLabel instanceof HTMLElement) {
+        submitLabel.textContent = submitting ? '提交中…' : defaultSubmitText;
+      }
+    };
 
     const resetReplyState = () => {
       if (parentInput instanceof HTMLInputElement) {
@@ -593,7 +625,7 @@
           parentInput.value = commentId;
         }
         if (replyText instanceof HTMLElement) {
-          replyText.textContent = '回复 @' + author;
+          replyText.textContent = '正在回复 @' + author;
         }
         if (replyMeta instanceof HTMLElement) {
           replyMeta.classList.remove('is-hidden');
@@ -606,7 +638,7 @@
         commentForm.scrollIntoView({ behavior: 'smooth', block: 'center' });
         window.setTimeout(() => {
           if (commentTextarea instanceof HTMLTextAreaElement) {
-            commentTextarea.focus();
+            commentTextarea.focus({ preventScroll: true });
           }
         }, 220);
       });
@@ -618,6 +650,10 @@
 
     commentForm.addEventListener('submit', async (event) => {
       event.preventDefault();
+      if (submitButton instanceof HTMLButtonElement && submitButton.disabled) {
+        return;
+      }
+
       const formData = new FormData(commentForm);
       const kind = String(commentForm.dataset.commentKind || 'post');
       const postId = Number(commentForm.dataset.postId || '0');
@@ -669,6 +705,7 @@
         return;
       }
 
+      setSubmitting(true);
       if (status) {
         status.textContent = '正在提交评论...';
         status.dataset.state = '';
@@ -700,8 +737,11 @@
         }
         if (commentStatus === 'approved') {
           window.setTimeout(() => window.location.reload(), 900);
+        } else {
+          setSubmitting(false);
         }
       } catch (error) {
+        setSubmitting(false);
         if (status) {
           status.textContent = error instanceof Error ? error.message : '评论提交失败，请稍后重试。';
           status.dataset.state = 'error';
