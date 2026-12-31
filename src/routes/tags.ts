@@ -7,6 +7,7 @@ import {
   buildPaginationHeaders,
   createWPError,
   getSiteSettings,
+  isValidPositiveId,
   parsePageParam,
   parsePerPageParam,
   parseSqlOrder
@@ -63,10 +64,9 @@ tags.get('/', async (c) => {
     }
 
     if (post) {
-      query = `SELECT t.* FROM tags t
-               INNER JOIN post_tags pt ON t.id = pt.tag_id
-               WHERE pt.post_id = ?`;
-      params.push(parseInt(post));
+      const postId = parseInt(post, 10);
+      query += ' AND id IN (SELECT tag_id FROM post_tags WHERE post_id = ?)';
+      params.push(postId);
     }
 
     // Order
@@ -106,6 +106,11 @@ tags.get('/', async (c) => {
         countParams.push(...ids);
       }
     }
+    if (post) {
+      const postId = parseInt(post, 10);
+      countQuery += ' AND id IN (SELECT tag_id FROM post_tags WHERE post_id = ?)';
+      countParams.push(postId);
+    }
 
     const countResult = await c.env.DB.prepare(countQuery).bind(...countParams).first<{ count: number }>();
     const totalItems = countResult?.count || 0;
@@ -137,7 +142,10 @@ tags.get('/:id', async (c) => {
     const settings = await getSiteSettings(c.env);
     const baseUrl = settings.site_url || 'http://localhost:8787';
 
-    const id = parseInt(c.req.param('id') || '');
+    const id = parseInt(c.req.param('id') || '', 10);
+    if (!isValidPositiveId(id)) {
+      return createWPError('rest_term_invalid', 'Term does not exist.', 404);
+    }
 
     const tag = await c.env.DB.prepare('SELECT * FROM tags WHERE id = ?')
       .bind(id)
@@ -147,7 +155,9 @@ tags.get('/:id', async (c) => {
       return createWPError('rest_term_invalid', 'Term does not exist.', 404);
     }
 
-    return c.json(formatTagResponse(tag, baseUrl));
+    return c.json(formatTagResponse(tag, baseUrl), 200, {
+      'Cache-Control': 'public, max-age=60, s-maxage=300, stale-while-revalidate=600',
+    });
   } catch (error: any) {
     return createWPError('server_error', error.message, 500);
   }

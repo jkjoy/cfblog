@@ -8,7 +8,8 @@ enabled = true
 
 [observability.logs]
 enabled = true
-head_sampling_rate = 1
+# Sample 10% of logs to stay comfortably within the Workers Logs free tier quota (200k events/day)
+head_sampling_rate = 0.1
 
 [observability.traces]
 enabled = true

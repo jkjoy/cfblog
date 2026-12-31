@@ -184,6 +184,8 @@ cfblog/
 │   ├── public-site/       # 一体化前台渲染模块
 ├── schema.sql             # 完整数据库架构（已整合所有迁移）
 ├── wrangler.toml          # Cloudflare Workers 配置
+├── deploy.md              # GitHub Actions 自动部署说明
+├── cloudflare-config.md   # Cloudflare 控制台安全与免费额度优化配置
 ├── package.json
 └── README.md
 
@@ -331,6 +333,7 @@ npm run deploy
 
 - 工作流文件：`.github/workflows/deploy.yml`
 - 完整配置与排错说明：[deploy.md](./deploy.md)
+- Cloudflare 控制台安全与免费额度优化配置（Cache Rules / R2 自定义域 / WAF 限流）：[cloudflare-config.md](./cloudflare-config.md)
 - 触发方式：
   - 推送到 `main` 分支时自动部署
   - 在 GitHub Actions 页面手动执行 `workflow_dispatch`
@@ -410,7 +413,7 @@ npx wrangler secret list
 
 - 评论防护同时作用于文章评论和动态评论
 - 评论计数只统计 `approved` 状态
-- Cloudflare WAF / Bot Fight Mode 仍需在 Cloudflare 控制台手动配置，仓库不会自动创建规则
+- Cloudflare WAF / Bot Fight Mode / Cache Rules / R2 自定义域等控制台规则需在 Cloudflare Dashboard 手动配置，详细步骤与可直接复制的表达式见：[cloudflare-config.md](./cloudflare-config.md)
 
 ### 开发
 

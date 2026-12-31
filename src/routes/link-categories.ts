@@ -41,7 +41,11 @@ linkCategories.get('/', async (c) => {
       ORDER BY lc.name ASC
     `).all<LinkCategoryRow>();
 
-    return c.json(results.map((cat) => formatLinkCategoryResponse(cat, baseUrl)));
+    return c.json(
+      results.map((cat) => formatLinkCategoryResponse(cat, baseUrl)),
+      200,
+      { 'Cache-Control': 'public, max-age=60, s-maxage=300, stale-while-revalidate=600' }
+    );
   } catch (error: any) {
     console.error('[DEBUG] Failed to get link categories:', error);
     return c.json({ code: 'rest_internal_error', message: error.message }, 500);

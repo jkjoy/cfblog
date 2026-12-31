@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import type { AppEnv, JWTPayload, Post } from '../types';
 import { authMiddleware, optionalAuthMiddleware, requireRole } from '../auth';
-import { canViewNonPublicContent, generateSlug, getSiteSettings, parsePageParam, parsePerPageParam } from '../utils';
+import { canViewNonPublicContent, generateSlug, getSiteSettings, isValidPositiveId, parsePageParam, parsePerPageParam } from '../utils';
 
 const pages = new Hono<AppEnv>();
 
@@ -136,6 +136,12 @@ pages.get('/', optionalAuthMiddleware, async (c) => {
 
     c.header('X-WP-Total', total.toString());
     c.header('X-WP-TotalPages', totalPages.toString());
+    c.header(
+      'Cache-Control',
+      !user && status === 'publish' && !search
+        ? 'public, max-age=60, s-maxage=300, stale-while-revalidate=600'
+        : 'private, no-store'
+    );
 
     return c.json(results.map((p) => formatPageResponse(p, baseUrl)));
   } catch (error: any) {
@@ -146,7 +152,10 @@ pages.get('/', optionalAuthMiddleware, async (c) => {
 
 // Get single page
 pages.get('/:id', optionalAuthMiddleware, async (c) => {
-  const id = parseInt(c.req.param('id') || '');
+  const id = parseInt(c.req.param('id') || '', 10);
+  if (!isValidPositiveId(id)) {
+    return c.json({ code: 'rest_page_invalid', message: 'Invalid page ID.' }, 404);
+  }
 
   try {
     const settings = await getSiteSettings(c.env);
@@ -247,7 +256,10 @@ pages.post('/', authMiddleware, requireRole('administrator', 'editor'), async (c
 
 // Update page
 pages.put('/:id', authMiddleware, requireRole('administrator', 'editor'), async (c) => {
-  const id = parseInt(c.req.param('id') || '');
+  const id = parseInt(c.req.param('id') || '', 10);
+  if (!isValidPositiveId(id)) {
+    return c.json({ code: 'rest_page_invalid', message: 'Invalid page ID.' }, 404);
+  }
 
   try {
     const settings = await getSiteSettings(c.env);
@@ -360,7 +372,10 @@ pages.put('/:id', authMiddleware, requireRole('administrator', 'editor'), async 
 
 // Restore page from trash
 pages.post('/:id/restore', authMiddleware, requireRole('administrator', 'editor'), async (c) => {
-  const id = parseInt(c.req.param('id') || '');
+  const id = parseInt(c.req.param('id') || '', 10);
+  if (!isValidPositiveId(id)) {
+    return c.json({ code: 'rest_page_invalid', message: 'Invalid page ID.' }, 404);
+  }
 
   try {
     const settings = await getSiteSettings(c.env);
@@ -403,7 +418,10 @@ pages.post('/:id/restore', authMiddleware, requireRole('administrator', 'editor'
 
 // Delete page
 pages.delete('/:id', authMiddleware, requireRole('administrator', 'editor'), async (c) => {
-  const id = parseInt(c.req.param('id') || '');
+  const id = parseInt(c.req.param('id') || '', 10);
+  if (!isValidPositiveId(id)) {
+    return c.json({ code: 'rest_page_invalid', message: 'Invalid page ID.' }, 404);
+  }
   const force = c.req.query('force') === 'true';
 
   try {

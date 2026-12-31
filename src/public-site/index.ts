@@ -7,11 +7,13 @@ import { getPublicCommentProtectionSettings } from '../comment-security';
 import {
   buildGravatarUrl,
   getSiteSettings,
+  isBotUserAgent,
   md5,
   normalizeBaseUrl,
   normalizeMediaCdnUrl,
   rewriteHtmlMediaUrls,
   rewriteMediaUrl,
+  sanitizeHttpUrl,
 } from '../utils';
 import {
   buildEdgeCacheRequest,
@@ -24,6 +26,7 @@ import {
   PUBLIC_FEED_CACHE_CONTROL,
   PUBLIC_HTML_CACHE_CONTROL,
   PUBLIC_META_CACHE_CONTROL,
+  PUBLIC_NOT_FOUND_CACHE_CONTROL,
   PUBLIC_RSS_CACHE_TTL_SECONDS,
   PUBLIC_SITEMAP_CACHE_TTL_SECONDS,
   putEdgeCache,
@@ -261,6 +264,8 @@ interface RawCommentRow {
   id: number;
   parent_id: number | null;
   user_avatar_url: string | null;
+  user_id: number | null;
+  user_role: string | null;
 }
 
 interface RawMomentCommentRow {
@@ -272,6 +277,8 @@ interface RawMomentCommentRow {
   id: number;
   moment_id: number;
   parent_id: number | null;
+  user_id: number | null;
+  user_role: string | null;
 }
 
 const RESERVED_NAV_SLUGS = new Set([
@@ -296,8 +303,23 @@ const RESERVED_NAV_SLUGS = new Set([
 
 const RSS_FEED_LIMIT = 50;
 const MAX_CACHED_LIST_PAGE = 5;
-const BOT_USER_AGENT_PATTERN =
-  /bot|crawl|spider|slurp|bingpreview|facebookexternalhit|whatsapp|telegrambot|twitterbot|linkedinbot|discordbot|headless|lighthouse|pingdom|uptimerobot|curl|wget|python-requests|go-http-client|scrapy|bytespider|gptbot|claudebot|ccbot|semrush|ahrefs|mj12bot|dotbot|yandex/i;
+const SCANNER_PROBE_SLUGS = new Set([
+  'wp-login',
+  'wp-config',
+  'wp-includes',
+  'wp-content',
+  'xmlrpc',
+  'phpmyadmin',
+  'pma',
+  'adminer',
+  'cgi-bin',
+  'server-status',
+  'actuator',
+  'graphql',
+  'phpinfo',
+  'vendor',
+  'node_modules',
+]);
 
 const POST_CARD_SELECT_COLUMNS = `
   p.id, p.title, p.excerpt, p.slug, p.post_type, p.author_id,
@@ -317,13 +339,6 @@ const ARCHIVE_POST_SELECT_COLUMNS = `
   NULL AS author_display_name, NULL AS author_username,
   NULL AS author_avatar_url, NULL AS author_bio
 `;
-
-function isBotUserAgent(userAgent?: string | null): boolean {
-  if (!userAgent) {
-    return false;
-  }
-  return BOT_USER_AGENT_PATTERN.test(userAgent);
-}
 
 function canUseEdgeCache(c: AppContext): boolean {
   if (c.req.method !== 'GET') {
@@ -388,7 +403,9 @@ async function serveCachedPublicResponse(
   }
 
   if (response.status === 404) {
-    return withCacheControl(response, 'public, max-age=60');
+    const notFoundResponse = withCacheControl(response, PUBLIC_NOT_FOUND_CACHE_CONTROL);
+    putEdgeCache(c, cacheRequest, notFoundResponse);
+    return notFoundResponse;
   }
 
   return response;
@@ -787,8 +804,8 @@ async function renderMomentsPage(c: AppContext): Promise<Response> {
 
 async function renderContentBySlug(c: AppContext): Promise<Response> {
   const slug = c.req.param('slug') || '';
-  if (!slug || slug.includes('.')) {
-    return c.notFound();
+  if (!slug || slug.includes('.') || SCANNER_PROBE_SLUGS.has(slug.toLowerCase())) {
+    return c.text('Not Found', 404, { 'Cache-Control': PUBLIC_NOT_FOUND_CACHE_CONTROL });
   }
 
   return serveCachedPublicResponse(c, {}, async () => {
@@ -1105,9 +1122,15 @@ async function getSiteMeta(env: Env, requestUrl: string): Promise<SiteMeta> {
   const adminAvatarUrl = adminEmail
     ? buildGravatarUrl(await md5(adminEmail), 96, gravatarBaseUrl, 'mp')
     : '';
-  const faviconUrl = rewriteMediaUrl(normalizeOptionalUrl(rawSettings.site_favicon), mediaCdnUrl);
+  const faviconUrl = sanitizeHttpUrl(
+    rewriteMediaUrl(normalizeOptionalUrl(rawSettings.site_favicon), mediaCdnUrl),
+    { allowRelative: true },
+  );
   const logoUrl =
-    rewriteMediaUrl(normalizeOptionalUrl(rawSettings.site_logo), mediaCdnUrl) ||
+    sanitizeHttpUrl(
+      rewriteMediaUrl(normalizeOptionalUrl(rawSettings.site_logo), mediaCdnUrl),
+      { allowRelative: true },
+    ) ||
     faviconUrl ||
     '/assets/images/logo.png';
   const socialLinks = buildSocialLinks(rawSettings);
@@ -1115,6 +1138,22 @@ async function getSiteMeta(env: Env, requestUrl: string): Promise<SiteMeta> {
   const commentProtection = getPublicCommentProtectionSettings(rawSettings);
   const homePostsPerPage = parsePositiveIntSetting(rawSettings.home_posts_per_page, 15);
   const theme = normalizeSiteTheme(rawSettings.site_theme);
+  const rawFooterText =
+    String(rawSettings.site_footer_text || '').trim() ||
+    '© CFBlog. Powered by Cloudflare Workers.';
+  const footerHtml = sanitizeHtml(rawFooterText, {
+    allowedTags: ['a', 'b', 'br', 'em', 'i', 'small', 'span', 'strong'],
+    allowedAttributes: {
+      a: ['href', 'rel', 'target', 'title'],
+    },
+    allowedSchemes: ['http', 'https', 'mailto'],
+    transformTags: {
+      a: sanitizeHtml.simpleTransform('a', {
+        rel: 'noopener noreferrer',
+        target: '_blank',
+      }),
+    },
+  });
 
   return {
     adminAvatarUrl,
@@ -1125,9 +1164,7 @@ async function getSiteMeta(env: Env, requestUrl: string): Promise<SiteMeta> {
     commentTurnstileSiteKey: commentProtection.turnstileSiteKey,
     description,
     faviconUrl,
-    footerHtml:
-      String(rawSettings.site_footer_text || '').trim() ||
-      '© CFBlog. Powered by Cloudflare Workers.',
+    footerHtml,
     gravatarBaseUrl,
     headHtml: String(rawSettings.head_html || ''),
     homePostsPerPage,
@@ -1169,18 +1206,17 @@ export async function getNavPages(env: Env): Promise<NavPage[]> {
 }
 
 async function getCounts(env: Env): Promise<CountInfo> {
-  const [articlesRow, categoriesRow, tagsRow] = await Promise.all([
-    env.DB.prepare(
-      `SELECT COUNT(*) AS count FROM posts WHERE post_type = 'post' AND status = 'publish'`,
-    ).first<{ count: number }>(),
-    env.DB.prepare(`SELECT COUNT(*) AS count FROM categories`).first<{ count: number }>(),
-    env.DB.prepare(`SELECT COUNT(*) AS count FROM tags`).first<{ count: number }>(),
-  ]);
+  const row = await env.DB.prepare(`
+    SELECT
+      (SELECT COUNT(*) FROM posts WHERE post_type = 'post' AND status = 'publish') AS articles,
+      (SELECT COUNT(*) FROM categories) AS categories,
+      (SELECT COUNT(*) FROM tags) AS tags
+  `).first<{ articles: number; categories: number; tags: number }>();
 
   return {
-    articles: Number(articlesRow?.count || 0),
-    categories: Number(categoriesRow?.count || 0),
-    tags: Number(tagsRow?.count || 0),
+    articles: Number(row?.articles || 0),
+    categories: Number(row?.categories || 0),
+    tags: Number(row?.tags || 0),
   };
 }
 
@@ -1604,12 +1640,12 @@ async function getContentDetailBySlug(
 async function getCommentsForPost(
   env: Env,
   postId: number,
-  adminEmail: string,
+  _adminEmail: string,
   gravatarBaseUrl: string,
 ): Promise<CommentNode[]> {
   const result = await env.DB.prepare(`
     SELECT c.id, c.author_name, c.author_email, c.author_url, c.content, c.created_at, c.parent_id,
-           u.avatar_url AS user_avatar_url
+           c.user_id, u.avatar_url AS user_avatar_url, u.role AS user_role
     FROM comments c
     LEFT JOIN users u ON u.id = c.user_id
     WHERE c.post_id = ?
@@ -1627,7 +1663,7 @@ async function getCommentsForPost(
     return {
       ...row,
       avatar_url:
-        String(row.user_avatar_url || '').trim() ||
+        sanitizeHttpUrl(String(row.user_avatar_url || '').trim(), { allowRelative: true }) ||
         (emailHash
           ? buildGravatarUrl(emailHash, 96, gravatarBaseUrl, 'mp')
           : createMonogramDataUri(String(row.author_name || '匿名'))),
@@ -1637,9 +1673,10 @@ async function getCommentsForPost(
   for (const row of rows) {
     const node: CommentNode = {
       avatarUrl: String(row.avatar_url || ''),
-      isAdminAuthor: !!adminEmail && normalizeEmail(row.author_email) === adminEmail,
+      isAdminAuthor:
+        !!row.user_id && ['administrator', 'editor'].includes(String(row.user_role || '')),
       authorName: String(row.author_name || '匿名访客'),
-      authorUrl: String(row.author_url || ''),
+      authorUrl: sanitizeHttpUrl(row.author_url),
       children: [],
       contentHtml: renderCommentContent(String(row.content || '')),
       createdAt: String(row.created_at || ''),
@@ -1722,13 +1759,14 @@ async function getLinkGroups(env: Env, mediaCdnUrl = ''): Promise<LinkGroup[]> {
     const current = itemsByGroup.get(Number(row.category_id)) || [];
     current.push({
       avatar:
-        rewriteMediaUrl(normalizeOptionalUrl(row.avatar), mediaCdnUrl) ||
-        createMonogramDataUri(String(row.name || 'Link')),
+        sanitizeHttpUrl(rewriteMediaUrl(normalizeOptionalUrl(row.avatar), mediaCdnUrl), {
+          allowRelative: true,
+        }) || createMonogramDataUri(String(row.name || 'Link')),
       categoryName: String(row.category_name || '未分组'),
       description: String(row.description || ''),
       name: String(row.name || '未命名站点'),
-      target: String(row.target || '_blank'),
-      url: String(row.url || '#'),
+      target: row.target === '_self' ? '_self' : '_blank',
+      url: sanitizeHttpUrl(row.url) || '#',
     });
     itemsByGroup.set(Number(row.category_id), current);
   }
@@ -1804,7 +1842,7 @@ async function getMoments(
 async function getMomentCommentMap(
   env: Env,
   momentIds: number[],
-  adminEmail: string,
+  _adminEmail: string,
   gravatarBaseUrl: string,
 ): Promise<Map<number, MomentCommentNode[]>> {
   const map = new Map<number, MomentCommentNode[]>();
@@ -1814,11 +1852,13 @@ async function getMomentCommentMap(
 
   try {
     const result = await env.DB.prepare(`
-      SELECT id, moment_id, parent_id, author_name, author_email, author_url, content, created_at
-      FROM moment_comments
-      WHERE moment_id IN (${momentIds.map(() => '?').join(',')})
-        AND status = 'approved'
-      ORDER BY created_at ASC
+      SELECT mc.id, mc.moment_id, mc.parent_id, mc.author_name, mc.author_email, mc.author_url,
+             mc.content, mc.created_at, mc.user_id, u.role AS user_role
+      FROM moment_comments mc
+      LEFT JOIN users u ON u.id = mc.user_id
+      WHERE mc.moment_id IN (${momentIds.map(() => '?').join(',')})
+        AND mc.status = 'approved'
+      ORDER BY mc.created_at ASC
     `).bind(...momentIds).all<RawMomentCommentRow>();
 
     const nodeMap = new Map<number, MomentCommentNode>();
@@ -1830,9 +1870,10 @@ async function getMomentCommentMap(
         avatarUrl: emailHash
           ? buildGravatarUrl(emailHash, 96, gravatarBaseUrl, 'mp')
           : createMonogramDataUri(String(row.author_name || '匿名')),
-        isAdminAuthor: !!adminEmail && normalizeEmail(row.author_email) === adminEmail,
+        isAdminAuthor:
+          !!row.user_id && ['administrator', 'editor'].includes(String(row.user_role || '')),
         authorName: String(row.author_name || '匿名访客'),
-        authorUrl: String(row.author_url || ''),
+        authorUrl: sanitizeHttpUrl(row.author_url),
         children: [],
         contentHtml: renderCommentContent(String(row.content || '')),
         createdAt: String(row.created_at || ''),
@@ -2379,9 +2420,10 @@ function renderPostCard(post: PostCard, options?: { badge?: string }): string {
 }
 
 function renderLinkItem(item: LinkItem): string {
+  const safeHref = sanitizeHttpUrl(item.url) || '#';
   const relValue = item.target === '_blank' ? 'noopener noreferrer' : '';
   return `
-    <a href="${escapeAttribute(item.url)}" target="${escapeAttribute(
+    <a href="${escapeAttribute(safeHref)}" target="${escapeAttribute(
       item.target || '_blank',
     )}" rel="${escapeAttribute(relValue)}">
       <img class="avatar" src="${escapeAttribute(
@@ -2498,8 +2540,9 @@ function renderCommentTree(
   const formId = options?.formId || 'post-comment-form';
   const idPrefix = options?.idPrefix || 'comment';
   const parentAuthorName = options?.parentAuthorName || '';
-  const authorNameMarkup = node.authorUrl
-    ? `<a class="comment-author-link" href="${escapeAttribute(node.authorUrl)}" target="_blank" rel="noopener noreferrer"><strong>${escapeHtml(node.authorName)}</strong></a>`
+  const safeAuthorUrl = sanitizeHttpUrl(node.authorUrl);
+  const authorNameMarkup = safeAuthorUrl
+    ? `<a class="comment-author-link" href="${escapeAttribute(safeAuthorUrl)}" target="_blank" rel="noopener noreferrer"><strong>${escapeHtml(node.authorName)}</strong></a>`
     : `<strong class="comment-author-link">${escapeHtml(node.authorName)}</strong>`;
 
   return `
@@ -2942,34 +2985,43 @@ function buildSocialLinks(settings: Record<string, any>): SocialLink[] {
   const qq = normalizeOptionalUrl(settings.social_qq);
 
   if (telegram) {
-    links.push({
-      href: telegram.startsWith('http') ? telegram : `https://t.me/${telegram.replace(/^@/, '')}`,
-      icon: 'telegram',
-      label: 'Telegram',
-    });
+    const href = sanitizeHttpUrl(
+      /^https?:\/\//i.test(telegram)
+        ? telegram
+        : `https://t.me/${encodeURIComponent(telegram.replace(/^@/, ''))}`,
+    );
+    if (href) {
+      links.push({ href, icon: 'telegram', label: 'Telegram' });
+    }
   }
   if (x) {
-    links.push({
-      href: x.startsWith('http') ? x : `https://x.com/${x.replace(/^@/, '')}`,
-      icon: 'x',
-      label: 'X',
-    });
+    const href = sanitizeHttpUrl(
+      /^https?:\/\//i.test(x)
+        ? x
+        : `https://x.com/${encodeURIComponent(x.replace(/^@/, ''))}`,
+    );
+    if (href) {
+      links.push({ href, icon: 'x', label: 'X' });
+    }
   }
   if (mastodon) {
-    links.push({
-      href: mastodon.startsWith('http') ? mastodon : `https://${mastodon.replace(/^@/, '')}`,
-      icon: 'mastodon',
-      label: 'Mastodon',
-    });
+    const href = sanitizeHttpUrl(
+      /^https?:\/\//i.test(mastodon)
+        ? mastodon
+        : `https://${mastodon.replace(/^@/, '')}`,
+    );
+    if (href) {
+      links.push({ href, icon: 'mastodon', label: 'Mastodon' });
+    }
   }
-  if (email) {
+  if (email && /^[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+$/.test(email)) {
     links.push({
       href: `mailto:${email}`,
       icon: 'email',
       label: email,
     });
   }
-  if (qq) {
+  if (qq && /^\d{5,15}$/.test(qq)) {
     links.push({
       href: `https://wpa.qq.com/msgrd?v=3&uin=${encodeURIComponent(qq)}&site=qq&menu=yes`,
       icon: 'qq',
@@ -3546,12 +3598,6 @@ function renderRssXml(site: SiteMeta, items: RssFeedItem[]): string {
     <ttl>60</ttl>
     <lastBuildDate>${escapeHtml(lastBuildDate)}</lastBuildDate>
     <atom:link href="${escapeAttribute(feedUrl)}" rel="self" type="application/rss+xml" />
-    ${
-      site.adminEmail
-        ? `<managingEditor>${escapeHtml(site.adminEmail)} (${escapeHtml(site.authorName)})</managingEditor>
-    <webMaster>${escapeHtml(site.adminEmail)} (${escapeHtml(site.authorName)})</webMaster>`
-        : ''
-    }
     ${
       channelImageUrl
         ? `<image>

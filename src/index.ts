@@ -46,6 +46,11 @@ app.use('*', async (c, next) => {
       "form-action 'self'; frame-ancestors 'none'; frame-src 'self'; img-src 'self' data: https:; " +
       "media-src 'self' https:; object-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'"
     );
+  } else if (!c.res.headers.has('Content-Security-Policy') && !c.req.path.startsWith('/wp-json')) {
+    c.header(
+      'Content-Security-Policy',
+      "base-uri 'self'; object-src 'none'; frame-ancestors 'self'; form-action 'self'"
+    );
   }
 });
 
@@ -289,8 +294,10 @@ app.route('/wp-json/wp/v2/moments', moments);
 app.get('/media/*', async (c) => {
   try {
     const path = c.req.path.replace(/^\/media\//, '');
-    if (!path) {
-      return c.text('File not found', 404);
+    if (!path || path.includes('..') || path.includes('\\') || path.includes('\0')) {
+      return c.text('File not found', 404, {
+        'Cache-Control': 'public, max-age=60, s-maxage=300',
+      });
     }
 
     if (c.env.DB) {
@@ -300,14 +307,16 @@ app.get('/media/*', async (c) => {
         const requestOrigin = new URL(c.req.url).origin;
         const cdnOrigin = new URL(cdnBase).origin;
         if (cdnOrigin !== requestOrigin) {
-          return new Response(null, {
+          const redirectResponse = new Response(null, {
             status: 301,
             headers: {
               Location: `${cdnBase}/${path}`,
-              'Cache-Control': 'public, max-age=86400',
+              'Cache-Control': 'public, max-age=86400, s-maxage=604800',
               'Access-Control-Allow-Origin': '*',
             },
           });
+          putEdgeCache(c, buildEdgeCacheRequest(c.req.url), redirectResponse);
+          return redirectResponse;
         }
       }
     }
@@ -335,21 +344,27 @@ app.get('/media/*', async (c) => {
     });
 
     if (!object) {
-      return c.text('File not found', 404, {
-        'Cache-Control': 'public, max-age=60',
+      const notFoundResponse = c.text('File not found', 404, {
+        'Cache-Control': 'public, max-age=60, s-maxage=300',
       });
+      putEdgeCache(c, cacheRequest, notFoundResponse);
+      return notFoundResponse;
     }
 
     const headers = new Headers();
     object.writeHttpMetadata(headers);
-    if (!headers.has('Content-Type')) {
-      headers.set('Content-Type', object.httpMetadata?.contentType || 'application/octet-stream');
-    }
+    const contentType = headers.get('Content-Type') || object.httpMetadata?.contentType || 'application/octet-stream';
+    headers.set('Content-Type', contentType);
     if (object.httpEtag) {
       headers.set('ETag', object.httpEtag);
     }
     headers.set('Cache-Control', 'public, max-age=31536000, immutable');
     headers.set('Access-Control-Allow-Origin', '*');
+    // Isolate non-media active content (e.g. PDF) so it cannot execute scripts on the blog origin.
+    if (!contentType.startsWith('image/') && !contentType.startsWith('video/') && !contentType.startsWith('audio/')) {
+      headers.set('Content-Disposition', 'attachment');
+      headers.set('Content-Security-Policy', 'sandbox');
+    }
 
     if (!('body' in object) || !object.body) {
       return new Response(null, { status: 304, headers });

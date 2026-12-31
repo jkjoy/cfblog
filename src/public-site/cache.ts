@@ -11,9 +11,10 @@ export const PUBLIC_COMMON_CACHE_TTL_SECONDS = 3600;
 export const PUBLIC_RSS_CACHE_TTL_SECONDS = 3600;
 export const PUBLIC_SITEMAP_CACHE_TTL_SECONDS = 21600;
 
-export const PUBLIC_HTML_CACHE_CONTROL = 'public, max-age=60, s-maxage=300, stale-while-revalidate=600';
-export const PUBLIC_FEED_CACHE_CONTROL = 'public, max-age=900, s-maxage=1800, stale-while-revalidate=3600';
-export const PUBLIC_META_CACHE_CONTROL = 'public, max-age=3600, s-maxage=7200, stale-while-revalidate=86400';
+export const PUBLIC_HTML_CACHE_CONTROL = 'public, max-age=60, s-maxage=3600, stale-while-revalidate=86400';
+export const PUBLIC_FEED_CACHE_CONTROL = 'public, max-age=900, s-maxage=21600, stale-while-revalidate=86400';
+export const PUBLIC_META_CACHE_CONTROL = 'public, max-age=3600, s-maxage=86400, stale-while-revalidate=604800';
+export const PUBLIC_NOT_FOUND_CACHE_CONTROL = 'public, max-age=60, s-maxage=300';
 
 const MEMORY_CACHE_LIMIT = 200;
 const memoryCache = new Map<string, { expiresAt: number; payload: string }>();

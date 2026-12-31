@@ -6,23 +6,52 @@ import {
   canViewNonPublicContent,
   createWPError,
   getSiteSettings,
+  isBotUserAgent,
   isEditorRole,
+  isValidPositiveId,
   md5,
   parsePageParam,
   parsePerPageParam,
   parseSqlOrder,
-  rewriteMediaUrl
+  rewriteMediaUrl,
+  sanitizeHttpUrl,
 } from '../utils';
 import { authMiddleware, optionalAuthMiddleware, requireRole } from '../auth';
 import { sendCommentNotifications } from '../mail';
 import {
   applyCountDelta,
   getApprovedStatusDelta,
+  getRequestIp,
+  MAX_COMMENT_AUTHOR_EMAIL_LENGTH,
+  MAX_COMMENT_AUTHOR_NAME_LENGTH,
+  MAX_COMMENT_AUTHOR_URL_LENGTH,
+  MAX_COMMENT_CONTENT_LENGTH,
   moderateCommentSubmission,
 } from '../comment-security';
 import { bumpPublicCacheVersion, runInBackground } from '../public-site/cache';
 
 const moments = new Hono<AppEnv>();
+const LIKE_THROTTLE_MS = 10_000;
+const LIKE_THROTTLE_MAX_ENTRIES = 1000;
+const recentLikeActions = new Map<string, number>();
+
+function isLikeThrottled(ip: string, momentId: number, action: 'like' | 'unlike'): boolean {
+  const now = Date.now();
+  const key = `${ip || 'unknown'}:${momentId}:${action}`;
+  const last = recentLikeActions.get(key);
+  if (last && now - last < LIKE_THROTTLE_MS) {
+    return true;
+  }
+  recentLikeActions.delete(key);
+  if (recentLikeActions.size >= LIKE_THROTTLE_MAX_ENTRIES) {
+    const oldest = recentLikeActions.keys().next().value;
+    if (oldest !== undefined) {
+      recentLikeActions.delete(oldest);
+    }
+  }
+  recentLikeActions.set(key, now);
+  return false;
+}
 
 function getBaseUrl(value: unknown): string {
   return String(value || 'http://localhost:8787').replace(/\/$/, '');
@@ -119,14 +148,7 @@ function formatMomentCommentResponse(comment: any, baseUrl: string, isAdmin = fa
 }
 
 function getClientIp(c: any): string {
-  return (
-    c.req.header('cf-connecting-ip') ||
-    c.req.header('x-forwarded-for') ||
-    c.req.header('x-real-ip') ||
-    ''
-  )
-    .split(',')[0]
-    .trim();
+  return getRequestIp(c);
 }
 
 async function getMomentOr404(env: Env, id: number): Promise<any | null> {
@@ -416,14 +438,30 @@ moments.post('/:id/comments', optionalAuthMiddleware, async (c) => {
       website,
     } = body;
 
-    if (!content || !String(content).trim()) {
+    const trimmedContent = String(content || '').trim();
+    if (!trimmedContent) {
       return createWPError('rest_missing_callback_param', 'Missing parameter(s): content', 400);
+    }
+    if (trimmedContent.length > MAX_COMMENT_CONTENT_LENGTH) {
+      return createWPError('rest_invalid_param', `Comment content cannot exceed ${MAX_COMMENT_CONTENT_LENGTH} characters.`, 400);
+    }
+
+    const rawAuthorUrl = String(author_url || '').trim();
+    let safeAuthorUrl = '';
+    if (rawAuthorUrl) {
+      if (rawAuthorUrl.length > MAX_COMMENT_AUTHOR_URL_LENGTH) {
+        return createWPError('rest_invalid_param', 'Invalid author_url.', 400);
+      }
+      safeAuthorUrl = sanitizeHttpUrl(rawAuthorUrl);
+      if (!safeAuthorUrl) {
+        return createWPError('rest_invalid_param', 'Invalid author_url. Only http and https URLs are allowed.', 400);
+      }
     }
 
     let userId: number | null = null;
-    let commentAuthorName = author_name;
-    let commentAuthorEmail = author_email;
-    let commentAuthorUrl = author_url;
+    let commentAuthorName = String(author_name || '').trim();
+    let commentAuthorEmail = String(author_email || '').trim();
+    let commentAuthorUrl = safeAuthorUrl;
     let parentCommentRecord: any = null;
 
     try {
@@ -437,14 +475,14 @@ moments.post('/:id/comments', optionalAuthMiddleware, async (c) => {
         if (userRecord) {
           commentAuthorName = userRecord.display_name || userRecord.username;
           commentAuthorEmail = userRecord.email;
-          commentAuthorUrl = author_url || '';
+          commentAuthorUrl = safeAuthorUrl;
         }
       }
     } catch {
       // guest comment
     }
 
-    if (!userId && (!author_name || !author_email)) {
+    if (!userId && (!commentAuthorName || !commentAuthorEmail)) {
       return createWPError(
         'rest_missing_callback_param',
         'Missing parameter(s): author_name, author_email',
@@ -453,21 +491,29 @@ moments.post('/:id/comments', optionalAuthMiddleware, async (c) => {
     }
 
     if (!userId) {
+      if (
+        commentAuthorName.length > MAX_COMMENT_AUTHOR_NAME_LENGTH ||
+        commentAuthorEmail.length > MAX_COMMENT_AUTHOR_EMAIL_LENGTH
+      ) {
+        return createWPError('rest_invalid_param', 'Author name or email is too long.', 400);
+      }
+
       const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-      if (!emailRegex.test(String(author_email))) {
+      if (!emailRegex.test(commentAuthorEmail)) {
         return createWPError('rest_invalid_param', 'Invalid author_email.', 400);
       }
     }
 
     if (parent) {
       parentCommentRecord = await c.env.DB.prepare(`
-        SELECT id, author_name, author_email, content
+        SELECT id, author_name, author_email, content, status
         FROM moment_comments
         WHERE id = ?
           AND moment_id = ?
       `).bind(parent, momentId).first();
 
-      if (!parentCommentRecord) {
+      const isAdminUser = !!user && ['administrator', 'editor'].includes(user.role);
+      if (!parentCommentRecord || (!isAdminUser && parentCommentRecord.status !== 'approved')) {
         return createWPError('rest_comment_invalid_parent', 'Invalid parent comment ID.', 400);
       }
     }
@@ -476,7 +522,7 @@ moments.post('/:id/comments', optionalAuthMiddleware, async (c) => {
       authorEmail: commentAuthorEmail,
       authorIp: getClientIp(c),
       authorUrl: commentAuthorUrl,
-      content: String(content).trim(),
+      content: trimmedContent,
       env: c.env,
       honeypot: website,
       resourceColumn: 'moment_id',
@@ -492,23 +538,25 @@ moments.post('/:id/comments', optionalAuthMiddleware, async (c) => {
     }
 
     const commentStatus = moderation.status || 'pending';
+    const now = new Date().toISOString();
 
     const result = await c.env.DB.prepare(`
       INSERT INTO moment_comments (
         moment_id, parent_id, author_name, author_email, author_url,
         author_ip, content, status, user_id, created_at
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).bind(
       momentId,
       parent || 0,
       commentAuthorName,
       commentAuthorEmail,
-      commentAuthorUrl || '',
+      commentAuthorUrl,
       getClientIp(c),
-      String(content).trim(),
+      trimmedContent,
       commentStatus,
       userId,
+      now,
     ).run();
 
     if (commentStatus === 'approved') {
@@ -596,8 +644,13 @@ moments.put('/:id/comments/:commentId', authMiddleware, async (c) => {
       params.push(author_email);
     }
     if (author_url !== undefined) {
+      const rawUrl = String(author_url || '').trim();
+      const safeUrl = rawUrl ? sanitizeHttpUrl(rawUrl) : '';
+      if (rawUrl && !safeUrl) {
+        return createWPError('rest_invalid_param', 'Invalid author_url. Only http and https URLs are allowed.', 400);
+      }
       updates.push('author_url = ?');
-      params.push(author_url);
+      params.push(safeUrl);
     }
     if (author_ip !== undefined) {
       updates.push('author_ip = ?');
@@ -725,9 +778,17 @@ moments.delete('/:id/comments/:commentId', authMiddleware, async (c) => {
 // POST /wp/v2/moments/:id/like - Like moment
 moments.post('/:id/like', async (c) => {
   try {
-    const id = parseInt(c.req.param('id') || '');
+    const id = parseInt(c.req.param('id') || '', 10);
+    if (!isValidPositiveId(id)) {
+      return createWPError('moment_not_found', 'Moment not found', 404);
+    }
+    const clientIp = getClientIp(c);
+    if (isLikeThrottled(clientIp, id, 'like')) {
+      return createWPError('too_many_requests', 'Too many requests. Please try again later.', 429);
+    }
+
     const moment = await getMomentOr404(c.env, id);
-    if (!moment) {
+    if (!moment || moment.status !== 'publish') {
       return createWPError('moment_not_found', 'Moment not found', 404);
     }
 
@@ -741,7 +802,7 @@ moments.post('/:id/like', async (c) => {
       .bind(id)
       .first<{ like_count: number }>();
 
-    runInBackground(c, bumpPublicCacheVersion(c.env));
+    // Do not invalidate the entire site's cache on every anonymous like click.
     return c.json({
       id,
       like_count: Number(updated?.like_count || 0),
@@ -756,9 +817,17 @@ moments.post('/:id/like', async (c) => {
 // DELETE /wp/v2/moments/:id/like - Unlike moment
 moments.delete('/:id/like', async (c) => {
   try {
-    const id = parseInt(c.req.param('id') || '');
+    const id = parseInt(c.req.param('id') || '', 10);
+    if (!isValidPositiveId(id)) {
+      return createWPError('moment_not_found', 'Moment not found', 404);
+    }
+    const clientIp = getClientIp(c);
+    if (isLikeThrottled(clientIp, id, 'unlike')) {
+      return createWPError('too_many_requests', 'Too many requests. Please try again later.', 429);
+    }
+
     const moment = await getMomentOr404(c.env, id);
-    if (!moment) {
+    if (!moment || moment.status !== 'publish') {
       return createWPError('moment_not_found', 'Moment not found', 404);
     }
 
@@ -772,7 +841,7 @@ moments.delete('/:id/like', async (c) => {
       .bind(id)
       .first<{ like_count: number }>();
 
-    runInBackground(c, bumpPublicCacheVersion(c.env));
+    // Do not invalidate the entire site's cache on every anonymous unlike click.
     return c.json({
       id,
       like_count: Number(updated?.like_count || 0),
@@ -809,7 +878,7 @@ moments.get('/:id', optionalAuthMiddleware, async (c) => {
       .bind((moment as any).author_id)
       .first();
 
-    if (!user) {
+    if (!user && !isBotUserAgent(c.req.header('user-agent'))) {
       runInBackground(
         c,
         c.env.DB.prepare('UPDATE moments SET view_count = view_count + 1 WHERE id = ?')
@@ -819,7 +888,13 @@ moments.get('/:id', optionalAuthMiddleware, async (c) => {
     }
 
     return c.json(
-      formatMomentResponse(moment, author, baseUrl, adminAvatarUrl, settings?.gravatar_base_url, settings?.media_cdn_url)
+      formatMomentResponse(moment, author, baseUrl, adminAvatarUrl, settings?.gravatar_base_url, settings?.media_cdn_url),
+      200,
+      {
+        'Cache-Control': !user && (moment as any).status === 'publish'
+          ? 'public, max-age=60, s-maxage=300, stale-while-revalidate=600'
+          : 'private, no-store',
+      }
     );
   } catch (error) {
     console.error('Error fetching moment:', error);

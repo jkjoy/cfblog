@@ -9,7 +9,9 @@ import {
   buildPaginationHeaders,
   createWPError,
   getSiteSettings,
+  isBotUserAgent,
   isEditorRole,
+  isValidPositiveId,
   parsePageParam,
   parsePerPageParam,
   parseSqlOrder,
@@ -219,7 +221,10 @@ posts.get('/:id', optionalAuthMiddleware, async (c) => {
     const settings = await getSiteSettings(c.env);
     const baseUrl = settings.site_url || 'http://localhost:8787';
 
-    const id = parseInt(c.req.param('id') || '');
+    const id = parseInt(c.req.param('id') || '', 10);
+    if (!isValidPositiveId(id)) {
+      return createWPError('rest_post_invalid_id', 'Invalid post ID.', 404);
+    }
 
     const post = await c.env.DB.prepare('SELECT * FROM posts WHERE id = ? AND post_type = ?')
       .bind(id, 'post')
@@ -247,8 +252,8 @@ posts.get('/:id', optionalAuthMiddleware, async (c) => {
     const categoryIds = categoryResult.results.map((r) => r.category_id);
     const tagIds = tagResult.results.map((r) => r.tag_id);
 
-    // Admin/editor loads should not inflate public view counts.
-    if (!user) {
+    // Admin/editor loads and bot/crawler requests should not inflate public view counts or waste D1 writes.
+    if (!user && !isBotUserAgent(c.req.header('user-agent'))) {
       runInBackground(
         c,
         c.env.DB.prepare('UPDATE posts SET view_count = view_count + 1 WHERE id = ?')
@@ -510,8 +515,14 @@ posts.put('/:id', authMiddleware, async (c) => {
     if (slug !== undefined) {
       let newSlug: string;
       if (slug && slug.trim()) {
-        // Use provided slug
+        // Use provided slug, verifying uniqueness to avoid unhandled constraint errors
         newSlug = slug.trim();
+        const slugCollision = await c.env.DB.prepare('SELECT id FROM posts WHERE slug = ? AND id != ?')
+          .bind(newSlug, id)
+          .first();
+        if (slugCollision) {
+          return createWPError('rest_slug_exists', 'A post or page with this slug already exists.', 400);
+        }
       } else {
         // Slug is empty, generate with AI
         const titleForSlug = title !== undefined ? title : existingPost.title;

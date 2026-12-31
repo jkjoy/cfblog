@@ -6,9 +6,11 @@ import {
   buildPaginationHeaders,
   createWPError,
   getSiteSettings,
+  isValidPositiveId,
   parsePageParam,
   parsePerPageParam,
-  parseSqlOrder
+  parseSqlOrder,
+  sanitizeHttpUrl
 } from '../utils';
 import { authMiddleware, optionalAuthMiddleware, requireRole, generateToken, hashPassword, comparePassword, isUnsafeJwtSecret, validatePassword } from '../auth';
 
@@ -16,6 +18,7 @@ const users = new Hono<AppEnv>();
 const AUTH_COOKIE_NAME = 'auth_token';
 const AUTH_COOKIE_MAX_AGE = 7 * 24 * 60 * 60;
 const DUMMY_PASSWORD_HASH = '$2a$10$Entv3A1i49.2oDBTCDHgKOfDKiuTSxymSzdea7bUkK8KQWB6G76wK';
+const ALLOWED_USER_ROLES = new Set(['administrator', 'editor', 'author', 'contributor', 'subscriber']);
 
 type LoginLimit = {
   key: string;
@@ -42,12 +45,8 @@ function clearAuthCookie(c: any): void {
 }
 
 function getClientIp(c: any): string {
-  return String(
-    c.req.header('cf-connecting-ip') ||
-    c.req.header('x-forwarded-for') ||
-    c.req.header('x-real-ip') ||
-    ''
-  )
+  // Only trust Cloudflare's edge-injected header so attackers cannot spoof X-Forwarded-For to bypass limits.
+  return String(c.req.header('cf-connecting-ip') || '')
     .split(',')[0]
     .trim();
 }
@@ -65,10 +64,11 @@ async function getLoginLimits(c: any, user: User | null, username: string): Prom
     hashRateLimitValue(account)
   ]);
 
+  // Throttle by (IP, account) pair and by IP only — avoid a pure global account lockout
+  // which would let an attacker lock out the real administrator using their public username.
   return [
-    { key: `pair:${ipHash}:${accountHash}`, limit: 10, windowSeconds: 300 },
-    { key: `ip:${ipHash}`, limit: 60, windowSeconds: 300 },
-    { key: `account:${accountHash}`, limit: 30, windowSeconds: 900 }
+    { key: `pair:${ipHash}:${accountHash}`, limit: 5, windowSeconds: 300 },
+    { key: `ip:${ipHash}`, limit: 30, windowSeconds: 300 }
   ];
 }
 
@@ -107,11 +107,16 @@ async function recordFailedLogin(c: any, limits: LoginLimit[]): Promise<void> {
     `).bind(item.key, now, resetBefore, resetBefore, now);
   });
 
-  await c.env.DB.batch([
-    c.env.DB.prepare('DELETE FROM auth_login_attempts WHERE window_started_at <= ?')
-      .bind(now - 86400),
-    ...updates
-  ]);
+  // Only prune expired rows probabilistically (5%) to avoid unnecessary D1 writes on every failed login.
+  const statements: D1PreparedStatement[] = Math.random() < 0.05
+    ? [
+        c.env.DB.prepare('DELETE FROM auth_login_attempts WHERE window_started_at <= ?')
+          .bind(now - 86400),
+        ...updates
+      ]
+    : updates;
+
+  await c.env.DB.batch(statements);
 }
 
 async function clearLoginRateLimit(c: any, limits: LoginLimit[]): Promise<void> {
@@ -184,13 +189,22 @@ users.post('/login', async (c) => {
       user_display_name: user.display_name || user.username
     });
   } catch (error: any) {
-    return createWPError('server_error', error.message, 500);
+    console.error('Error during login:', error);
+    return createWPError('server_error', 'Internal server error.', 500);
   }
 });
 
 // POST /wp/v2/users/register - Register new user
 users.post('/register', async (c) => {
   try {
+    // Check whether public registration is closed FIRST to prevent unauthenticated username/email enumeration.
+    const existingUsersCheck = await c.env.DB.prepare('SELECT EXISTS(SELECT 1 FROM users) AS has_users')
+      .first<{ has_users: number }>();
+
+    if (Number(existingUsersCheck?.has_users || 0) === 1) {
+      return createWPError('registration_closed', 'Public registration is closed.', 403);
+    }
+
     const settings = await getSiteSettings(c.env);
     const baseUrl = settings.site_url || 'http://localhost:8787';
 
@@ -212,30 +226,6 @@ users.post('/register', async (c) => {
 
     if (isUnsafeJwtSecret(c.env.JWT_SECRET)) {
       return createWPError('server_not_configured', 'JWT_SECRET is not configured securely.', 500);
-    }
-
-    // Check if username or email already exists
-    const existingUser = await c.env.DB.prepare(
-      'SELECT id FROM users WHERE username = ? OR email = ?'
-    )
-      .bind(username, email)
-      .first();
-
-    if (existingUser) {
-      return createWPError(
-        'existing_user_login',
-        'Sorry, that username or email already exists!',
-        400
-      );
-    }
-
-    // Check if this is the first user - if so, make them an administrator
-    const userCount = await c.env.DB.prepare('SELECT COUNT(*) as count FROM users')
-      .first<{ count: number }>();
-
-    const isFirstUser = (userCount?.count || 0) === 0;
-    if (!isFirstUser) {
-      return createWPError('registration_closed', 'Public registration is closed.', 403);
     }
 
     const userRole = 'administrator';
@@ -283,12 +273,23 @@ users.post('/register', async (c) => {
       201
     );
   } catch (error: any) {
-    return createWPError('server_error', error.message, 500);
+    console.error('Error during registration:', error);
+    return createWPError('server_error', 'Internal server error.', 500);
   }
 });
 
-// POST /wp/v2/users/logout - Clear the browser session cookie
-users.post('/logout', (c) => {
+// POST /wp/v2/users/logout - Clear the browser session cookie and revoke active JWTs
+users.post('/logout', optionalAuthMiddleware, async (c) => {
+  const user = c.get('user') as JWTPayload | undefined;
+  if (user) {
+    try {
+      await c.env.DB.prepare('UPDATE users SET token_version = token_version + 1 WHERE id = ?')
+        .bind(user.userId)
+        .run();
+    } catch (error) {
+      console.error('Failed to bump token_version on logout:', error);
+    }
+  }
   clearAuthCookie(c);
   return c.json({ success: true });
 });
@@ -297,7 +298,12 @@ users.post('/logout', (c) => {
 users.get('/registration-status', async (c) => {
   const result = await c.env.DB.prepare('SELECT EXISTS(SELECT 1 FROM users) AS has_users')
     .first<{ has_users: number }>();
-  return c.json({ has_users: Number(result?.has_users || 0) === 1 });
+  const hasUsers = Number(result?.has_users || 0) === 1;
+  return c.json(
+    { has_users: hasUsers },
+    200,
+    { 'Cache-Control': hasUsers ? 'public, max-age=300, s-maxage=3600' : 'private, no-store' }
+  );
 });
 
 // GET /wp/v2/users/me - Get current user
@@ -424,7 +430,10 @@ users.get('/:id', optionalAuthMiddleware, async (c) => {
     const settings = await getSiteSettings(c.env);
     const baseUrl = settings.site_url || 'http://localhost:8787';
 
-    const id = parseInt(c.req.param('id') || '');
+    const id = parseInt(c.req.param('id') || '', 10);
+    if (!isValidPositiveId(id)) {
+      return createWPError('rest_user_invalid_id', 'Invalid user ID.', 404);
+    }
 
     // Check if user is authenticated admin or viewing their own profile
     let isAdmin = false;
@@ -471,6 +480,11 @@ users.post('/', authMiddleware, requireRole('administrator'), async (c) => {
     const passwordError = validatePassword(password);
     if (passwordError) {
       return createWPError('rest_invalid_password', passwordError, 400);
+    }
+
+    const targetRole = role || 'subscriber';
+    if (!ALLOWED_USER_ROLES.has(targetRole)) {
+      return createWPError('rest_invalid_param', 'Invalid user role.', 400);
     }
 
     // Check if username or email already exists
@@ -530,7 +544,10 @@ users.put('/:id', authMiddleware, async (c) => {
     const baseUrl = settings.site_url || 'http://localhost:8787';
 
     const currentUser = c.get('user') as JWTPayload;
-    const id = parseInt(c.req.param('id') || '');
+    const id = parseInt(c.req.param('id') || '', 10);
+    if (!isValidPositiveId(id)) {
+      return createWPError('rest_user_invalid_id', 'Invalid user ID.', 404);
+    }
 
     // Check if user can edit (self or admin)
     if (currentUser.userId !== id && currentUser.role !== 'administrator') {
@@ -597,8 +614,13 @@ users.put('/:id', authMiddleware, async (c) => {
     }
 
     if (avatar_url !== undefined) {
+      const rawAvatar = String(avatar_url || '').trim();
+      const safeAvatar = rawAvatar ? sanitizeHttpUrl(rawAvatar, { allowRelative: true }) : '';
+      if (rawAvatar && !safeAvatar) {
+        return createWPError('rest_invalid_param', 'Invalid avatar_url.', 400);
+      }
       updates.push('avatar_url = ?');
-      params.push(avatar_url);
+      params.push(safeAvatar);
     }
 
     let invalidateSessions = false;
@@ -616,6 +638,9 @@ users.put('/:id', authMiddleware, async (c) => {
     }
 
     if (role && currentUser.role === 'administrator') {
+      if (!ALLOWED_USER_ROLES.has(role)) {
+        return createWPError('rest_invalid_param', 'Invalid user role.', 400);
+      }
       updates.push('role = ?');
       params.push(role);
       invalidateSessions = true;
@@ -659,7 +684,10 @@ users.delete('/:id', authMiddleware, requireRole('administrator'), async (c) => 
     const settings = await getSiteSettings(c.env);
     const baseUrl = settings.site_url || 'http://localhost:8787';
 
-    const id = parseInt(c.req.param('id') || '');
+    const id = parseInt(c.req.param('id') || '', 10);
+    if (!isValidPositiveId(id)) {
+      return createWPError('rest_user_invalid_id', 'Invalid user ID.', 404);
+    }
     const reassign = c.req.query('reassign');
     const force = c.req.query('force') === 'true';
 

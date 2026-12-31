@@ -3,9 +3,115 @@ import { Env, Post, PostResponse, Category, CategoryResponse, Tag, TagResponse, 
 // Cache for settings to avoid repeated DB queries
 let settingsCache: Record<string, any> | null = null;
 let cacheTimestamp = 0;
-const CACHE_TTL = 60000; // 1 minute
+const CACHE_TTL = 300000; // 5 minutes (writes call clearSettingsCache)
 const AI_TEXT_MODEL = '@cf/meta/llama-3.1-8b-instruct-fp8' as const;
 export const DEFAULT_GRAVATAR_BASE_URL = 'https://cn.cravatar.com/avatar';
+const BOT_USER_AGENT_PATTERN =
+  /bot|crawl|spider|slurp|bingpreview|facebookexternalhit|whatsapp|telegrambot|twitterbot|linkedinbot|discordbot|headless|lighthouse|pingdom|uptimerobot|curl|wget|python-requests|go-http-client|scrapy|bytespider|gptbot|claudebot|ccbot|semrush|ahrefs|mj12bot|dotbot|yandex/i;
+
+export function isBotUserAgent(userAgent?: string | null): boolean {
+  if (!userAgent) {
+    return false;
+  }
+  return BOT_USER_AGENT_PATTERN.test(userAgent);
+}
+
+export function isValidPositiveId(id: number): boolean {
+  return Number.isInteger(id) && id > 0;
+}
+
+export function sanitizeHttpUrl(value: unknown, options?: { allowRelative?: boolean }): string {
+  const raw = String(value ?? '').trim();
+  if (!raw) {
+    return '';
+  }
+
+  // Reject control characters and whitespace tricks
+  if (/[\u0000-\u001f\u007f]/.test(raw)) {
+    return '';
+  }
+
+  if (options?.allowRelative && raw.startsWith('/') && !raw.startsWith('//')) {
+    return raw;
+  }
+
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return '';
+    }
+    return parsed.toString();
+  } catch {
+    return '';
+  }
+}
+
+function isPrivateOrReservedHost(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) {
+    return true;
+  }
+
+  if (
+    host === 'localhost' ||
+    host === '::1' ||
+    host === '::' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.startsWith('fc') ||
+    host.startsWith('fd') ||
+    host.startsWith('fe80:')
+  ) {
+    return true;
+  }
+
+  // Reject IPv4 private, loopback, link-local, carrier-grade NAT, and unspecified ranges
+  const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const [a, b] = [Number(ipv4Match[1]), Number(ipv4Match[2])];
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a >= 224) return true;
+  }
+
+  // Reject IPv4-mapped IPv6 addresses (e.g. ::ffff:127.0.0.1)
+  if (host.startsWith('::ffff:')) {
+    return true;
+  }
+
+  return false;
+}
+
+export function validatePublicWebhookUrl(value: unknown): string | null {
+  const raw = String(value ?? '').trim();
+  if (!raw) {
+    return '';
+  }
+
+  if (/[\u0000-\u001f\u007f]/.test(raw)) {
+    return null;
+  }
+
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'https:') {
+      return null;
+    }
+    if (parsed.username || parsed.password) {
+      return null;
+    }
+    if (isPrivateOrReservedHost(parsed.hostname)) {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
 
 export function parsePageParam(value: unknown, fallback = 1): number {
   const parsed = parseInt(String(value ?? '').trim(), 10);
@@ -833,11 +939,12 @@ export async function sendWebhook(env: Env, event: WebhookEvent, data: any): Pro
     const webhookSecret = settings.webhook_secret;
     const webhookEvents = settings.webhook_events || '';
 
-    if (!webhookUrl || webhookUrl.trim() === '') {
+    const safeWebhookUrl = validatePublicWebhookUrl(webhookUrl);
+    if (!safeWebhookUrl) {
       return;
     }
 
-    const enabledEvents = webhookEvents.split(',').map((e: string) => e.trim());
+    const enabledEvents = webhookEvents.split(',').map((e: string) => e.trim()).filter(Boolean);
     if (enabledEvents.length > 0 && !enabledEvents.includes(event)) {
       return;
     }
@@ -881,9 +988,10 @@ export async function sendWebhook(env: Env, event: WebhookEvent, data: any): Pro
       headers['X-Webhook-Signature'] = `sha256=${hashHex}`;
     }
 
-    await fetch(webhookUrl, {
+    await fetch(safeWebhookUrl, {
       method: 'POST',
       headers,
+      redirect: 'error',
       body: JSON.stringify(payload)
     });
   } catch {

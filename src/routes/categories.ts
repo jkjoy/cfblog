@@ -7,6 +7,7 @@ import {
   buildPaginationHeaders,
   createWPError,
   getSiteSettings,
+  isValidPositiveId,
   parsePageParam,
   parsePerPageParam,
   parseSqlOrder
@@ -81,10 +82,9 @@ categories.get('/', async (c) => {
     }
 
     if (post) {
-      query = `SELECT c.* FROM categories c
-               INNER JOIN post_categories pc ON c.id = pc.category_id
-               WHERE pc.post_id = ?`;
-      params.push(parseInt(post));
+      const postId = parseInt(post, 10);
+      query += ' AND id IN (SELECT category_id FROM post_categories WHERE post_id = ?)';
+      params.push(postId);
     }
 
     // Order
@@ -124,6 +124,11 @@ categories.get('/', async (c) => {
         countParams.push(...ids);
       }
     }
+    if (post) {
+      const postId = parseInt(post, 10);
+      countQuery += ' AND id IN (SELECT category_id FROM post_categories WHERE post_id = ?)';
+      countParams.push(postId);
+    }
 
     const countResult = await c.env.DB.prepare(countQuery).bind(...countParams).first<{ count: number }>();
     const totalItems = countResult?.count || 0;
@@ -155,7 +160,10 @@ categories.get('/:id', async (c) => {
     const settings = await getSiteSettings(c.env);
     const baseUrl = settings.site_url || 'http://localhost:8787';
 
-    const id = parseInt(c.req.param('id') || '');
+    const id = parseInt(c.req.param('id') || '', 10);
+    if (!isValidPositiveId(id)) {
+      return createWPError('rest_term_invalid', 'Term does not exist.', 404);
+    }
 
     const category = await c.env.DB.prepare('SELECT * FROM categories WHERE id = ?')
       .bind(id)
@@ -165,7 +173,9 @@ categories.get('/:id', async (c) => {
       return createWPError('rest_term_invalid', 'Term does not exist.', 404);
     }
 
-    return c.json(formatCategoryResponse(category, baseUrl));
+    return c.json(formatCategoryResponse(category, baseUrl), 200, {
+      'Cache-Control': 'public, max-age=60, s-maxage=300, stale-while-revalidate=600',
+    });
   } catch (error: any) {
     return createWPError('server_error', error.message, 500);
   }

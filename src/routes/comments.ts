@@ -7,9 +7,11 @@ import {
   buildPaginationHeaders,
   canViewNonPublicContent,
   createWPError,
+  isValidPositiveId,
   parsePageParam,
   parsePerPageParam,
   parseSqlOrder,
+  sanitizeHttpUrl,
   sendWebhook
 } from '../utils';
 import { sendCommentNotifications } from '../mail';
@@ -17,6 +19,10 @@ import {
   applyCountDelta,
   getApprovedStatusDelta,
   getRequestIp,
+  MAX_COMMENT_AUTHOR_EMAIL_LENGTH,
+  MAX_COMMENT_AUTHOR_NAME_LENGTH,
+  MAX_COMMENT_AUTHOR_URL_LENGTH,
+  MAX_COMMENT_CONTENT_LENGTH,
   moderateCommentSubmission,
 } from '../comment-security';
 import { bumpPublicCacheVersion, runInBackground } from '../public-site/cache';
@@ -36,6 +42,7 @@ interface ParentCommentRecord {
   author_name: string;
   author_email: string;
   content: string;
+  status: string;
 }
 
 interface PostRecord {
@@ -105,7 +112,7 @@ comments.get('/', optionalAuthMiddleware, async (c) => {
       params.push(parseInt(author));
     }
 
-    if (authorEmail) {
+    if (authorEmail && isAdmin) {
       query += ` AND c.author_email = ?`;
       params.push(authorEmail);
     }
@@ -156,7 +163,7 @@ comments.get('/', optionalAuthMiddleware, async (c) => {
       countParams.push(parseInt(author));
     }
 
-    if (authorEmail) {
+    if (authorEmail && isAdmin) {
       countQuery += ` AND c.author_email = ?`;
       countParams.push(authorEmail);
     }
@@ -179,16 +186,22 @@ comments.get('/', optionalAuthMiddleware, async (c) => {
     );
 
     // Add pagination headers
-    const headers = buildPaginationHeaders(
-      page,
-      perPage,
-      totalItems,
-      `${baseUrl}/wp-json/wp/v2/comments`
-    );
+    const headers: Record<string, string> = {
+      ...buildPaginationHeaders(
+        page,
+        perPage,
+        totalItems,
+        `${baseUrl}/wp-json/wp/v2/comments`
+      ),
+      'Cache-Control': !user
+        ? 'public, max-age=60, s-maxage=300, stale-while-revalidate=600'
+        : 'private, no-store',
+    };
 
     return c.json(formattedComments, 200, headers);
   } catch (error: any) {
-    return createWPError('rest_internal_error', error.message, 500);
+    console.error('Error listing comments:', error);
+    return createWPError('rest_internal_error', 'Internal server error.', 500);
   }
 });
 
@@ -201,7 +214,10 @@ comments.get('/:id', optionalAuthMiddleware, async (c) => {
     const user = c.get('user') as JWTPayload | undefined;
     const isAdmin = !!user && ['administrator', 'editor'].includes(user.role);
 
-    const id = parseInt(c.req.param('id') || '');
+    const id = parseInt(c.req.param('id') || '', 10);
+    if (!isValidPositiveId(id)) {
+      return createWPError('rest_comment_invalid_id', 'Invalid comment ID.', 404);
+    }
 
     const comment = await c.env.DB.prepare(`
       SELECT c.*, p.slug as post_slug, p.title as post_title,
@@ -264,7 +280,7 @@ comments.post('/', optionalAuthMiddleware, async (c) => {
     // If post is not provided but parent is, get post_id from parent comment
     if (!postId && parentId) {
       parentCommentRecord = await c.env.DB.prepare(
-        'SELECT id, post_id, author_name, author_email, content FROM comments WHERE id = ?'
+        'SELECT id, post_id, author_name, author_email, content, status FROM comments WHERE id = ?'
       )
         .bind(parentId)
         .first<ParentCommentRecord>();
@@ -279,15 +295,32 @@ comments.post('/', optionalAuthMiddleware, async (c) => {
       return createWPError('rest_missing_callback_param', 'Missing parameter(s): post', 400);
     }
 
-    if (!content || !String(content).trim()) {
+    const trimmedContent = String(content || '').trim();
+    if (!trimmedContent) {
       return createWPError('rest_missing_callback_param', 'Missing parameter(s): content', 400);
+    }
+    if (trimmedContent.length > MAX_COMMENT_CONTENT_LENGTH) {
+      return createWPError('rest_invalid_param', `Comment content cannot exceed ${MAX_COMMENT_CONTENT_LENGTH} characters.`, 400);
+    }
+
+    // Validate author_url protocol (prevent javascript: XSS)
+    const rawAuthorUrl = String(author_url || '').trim();
+    let safeAuthorUrl = '';
+    if (rawAuthorUrl) {
+      if (rawAuthorUrl.length > MAX_COMMENT_AUTHOR_URL_LENGTH) {
+        return createWPError('rest_invalid_param', 'Invalid author_url.', 400);
+      }
+      safeAuthorUrl = sanitizeHttpUrl(rawAuthorUrl);
+      if (!safeAuthorUrl) {
+        return createWPError('rest_invalid_param', 'Invalid author_url. Only http and https URLs are allowed.', 400);
+      }
     }
 
     // Check if authenticated
     let userId: number | null = null;
-    let commentAuthorName = author_name;
-    let commentAuthorEmail = author_email;
-    let commentAuthorUrl = author_url;
+    let commentAuthorName = String(author_name || '').trim();
+    let commentAuthorEmail = String(author_email || '').trim();
+    let commentAuthorUrl = safeAuthorUrl;
 
     try {
       const user = c.get('user') as JWTPayload | undefined;
@@ -308,7 +341,7 @@ comments.post('/', optionalAuthMiddleware, async (c) => {
 
     // If not authenticated, require author_name and author_email
     if (!userId) {
-      if (!author_name || !author_email) {
+      if (!commentAuthorName || !commentAuthorEmail) {
         return createWPError(
           'rest_missing_callback_param',
           'Missing parameter(s): author_name, author_email',
@@ -316,9 +349,16 @@ comments.post('/', optionalAuthMiddleware, async (c) => {
         );
       }
 
+      if (
+        commentAuthorName.length > MAX_COMMENT_AUTHOR_NAME_LENGTH ||
+        commentAuthorEmail.length > MAX_COMMENT_AUTHOR_EMAIL_LENGTH
+      ) {
+        return createWPError('rest_invalid_param', 'Author name or email is too long.', 400);
+      }
+
       // Validate email format
       const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-      if (!emailRegex.test(author_email)) {
+      if (!emailRegex.test(commentAuthorEmail)) {
         return createWPError('rest_invalid_param', 'Invalid author_email.', 400);
       }
     }
@@ -347,13 +387,18 @@ comments.post('/', optionalAuthMiddleware, async (c) => {
     if (parentId) {
       if (!parentCommentRecord) {
         parentCommentRecord = await c.env.DB.prepare(
-          'SELECT id, post_id, author_name, author_email, content FROM comments WHERE id = ?'
+          'SELECT id, post_id, author_name, author_email, content, status FROM comments WHERE id = ?'
         )
           .bind(parentId)
           .first<ParentCommentRecord>();
       }
 
-      if (!parentCommentRecord || Number(parentCommentRecord.post_id) !== postId) {
+      const isAdminUser = !!user && ['administrator', 'editor'].includes(user.role);
+      if (
+        !parentCommentRecord ||
+        Number(parentCommentRecord.post_id) !== postId ||
+        (!isAdminUser && parentCommentRecord.status !== 'approved')
+      ) {
         return createWPError('rest_comment_invalid_parent', 'Invalid parent comment ID.', 400);
       }
     }
@@ -367,7 +412,7 @@ comments.post('/', optionalAuthMiddleware, async (c) => {
       authorEmail: commentAuthorEmail,
       authorIp,
       authorUrl: commentAuthorUrl,
-      content: String(content).trim(),
+      content: trimmedContent,
       env: c.env,
       honeypot: website,
       resourceColumn: 'post_id',
@@ -396,9 +441,9 @@ comments.post('/', optionalAuthMiddleware, async (c) => {
       parentId,
       commentAuthorName,
       commentAuthorEmail,
-      commentAuthorUrl || '',
+      commentAuthorUrl,
       authorIp,
-      String(content).trim(),
+      trimmedContent,
       commentStatus,
       userId,
       now
@@ -432,8 +477,10 @@ comments.post('/', optionalAuthMiddleware, async (c) => {
       settings.gravatar_base_url
     );
 
-    // Trigger webhook and email notifications asynchronously
-    runInBackground(c, sendWebhook(c.env, 'comment.created', formattedComment));
+    // Do not fire external webhooks for spam comments
+    if (commentStatus !== 'spam') {
+      runInBackground(c, sendWebhook(c.env, 'comment.created', formattedComment));
+    }
 
     if (commentStatus === 'approved' && !userId) {
       runInBackground(c, bumpPublicCacheVersion(c.env));
@@ -455,7 +502,8 @@ comments.post('/', optionalAuthMiddleware, async (c) => {
 
     return c.json(formattedComment, 201);
   } catch (error: any) {
-    return createWPError('rest_internal_error', error.message, 500);
+    console.error('Error creating comment:', error);
+    return createWPError('rest_internal_error', 'Internal server error.', 500);
   }
 });
 
@@ -515,8 +563,13 @@ comments.put('/:id', authMiddleware, async (c) => {
     }
 
     if (author_url !== undefined) {
+      const rawUrl = String(author_url || '').trim();
+      const safeUrl = rawUrl ? sanitizeHttpUrl(rawUrl) : '';
+      if (rawUrl && !safeUrl) {
+        return createWPError('rest_invalid_param', 'Invalid author_url. Only http and https URLs are allowed.', 400);
+      }
       updates.push('author_url = ?');
-      params.push(author_url);
+      params.push(safeUrl);
     }
 
     if (author_ip !== undefined) {

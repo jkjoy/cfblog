@@ -146,7 +146,7 @@ async function saveSettings() {
       form.webhookSecret = '';
       form.webhookSecretConfigured = true;
     }
-    await site.load();
+    await site.load(true);
     message.success(t('settings.saved'));
   } catch (error) {
     message.error(error instanceof ApiError ? error.message : t('settings.saveFailed'));

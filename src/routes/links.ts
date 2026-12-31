@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import type { AppEnv, JWTPayload } from '../types';
 import { authMiddleware, optionalAuthMiddleware, requireRole } from '../auth';
-import { getSiteSettings, parsePageParam, parsePerPageParam } from '../utils';
+import { getSiteSettings, isValidPositiveId, parsePageParam, parsePerPageParam, sanitizeHttpUrl } from '../utils';
 
 const links = new Hono<AppEnv>();
 
@@ -129,7 +129,10 @@ links.get('/', optionalAuthMiddleware, async (c) => {
 
 // Get single link
 links.get('/:id', optionalAuthMiddleware, async (c) => {
-  const id = parseInt(c.req.param('id') || '');
+  const id = parseInt(c.req.param('id') || '', 10);
+  if (!isValidPositiveId(id)) {
+    return c.json({ code: 'rest_link_invalid', message: 'Invalid link ID.' }, 404);
+  }
 
   try {
     const settings = await getSiteSettings(c.env);
@@ -171,6 +174,20 @@ links.post('/', authMiddleware, requireRole('administrator', 'editor'), async (c
       return c.json({ code: 'rest_missing_callback_param', message: 'Missing required parameters: name, url' }, 400);
     }
 
+    const safeUrl = sanitizeHttpUrl(url);
+    if (!safeUrl) {
+      return c.json({ code: 'rest_invalid_param', message: 'Invalid url. Only http and https URLs are allowed.' }, 400);
+    }
+
+    const rawAvatar = String(avatar || '').trim();
+    const safeAvatar = rawAvatar ? sanitizeHttpUrl(rawAvatar, { allowRelative: true }) : '';
+    if (rawAvatar && !safeAvatar) {
+      return c.json({ code: 'rest_invalid_param', message: 'Invalid avatar URL.' }, 400);
+    }
+
+    const safeTarget = target === '_self' ? '_self' : '_blank';
+    const safeVisible = visible === 'no' ? 'no' : 'yes';
+
     const now = new Date().toISOString();
 
     const result = await c.env.DB.prepare(`
@@ -178,12 +195,12 @@ links.post('/', authMiddleware, requireRole('administrator', 'editor'), async (c
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).bind(
       name,
-      url,
+      safeUrl,
       description || '',
-      avatar || '',
+      safeAvatar,
       category_id || 1,
-      target || '_blank',
-      visible || 'yes',
+      safeTarget,
+      safeVisible,
       rating || 0,
       sort_order || 0,
       now,
@@ -217,7 +234,10 @@ links.post('/', authMiddleware, requireRole('administrator', 'editor'), async (c
 
 // Update link
 links.put('/:id', authMiddleware, requireRole('administrator', 'editor'), async (c) => {
-  const id = parseInt(c.req.param('id') || '');
+  const id = parseInt(c.req.param('id') || '', 10);
+  if (!isValidPositiveId(id)) {
+    return c.json({ code: 'rest_link_invalid', message: 'Invalid link ID.' }, 404);
+  }
 
   try {
     const settings = await getSiteSettings(c.env);
@@ -242,8 +262,12 @@ links.put('/:id', authMiddleware, requireRole('administrator', 'editor'), async 
     }
 
     if (url !== undefined) {
+      const safeUrl = sanitizeHttpUrl(url);
+      if (!safeUrl) {
+        return c.json({ code: 'rest_invalid_param', message: 'Invalid url. Only http and https URLs are allowed.' }, 400);
+      }
       updates.push('url = ?');
-      params.push(url);
+      params.push(safeUrl);
     }
 
     if (description !== undefined) {
@@ -252,8 +276,13 @@ links.put('/:id', authMiddleware, requireRole('administrator', 'editor'), async 
     }
 
     if (avatar !== undefined) {
+      const rawAvatar = String(avatar || '').trim();
+      const safeAvatar = rawAvatar ? sanitizeHttpUrl(rawAvatar, { allowRelative: true }) : '';
+      if (rawAvatar && !safeAvatar) {
+        return c.json({ code: 'rest_invalid_param', message: 'Invalid avatar URL.' }, 400);
+      }
       updates.push('avatar = ?');
-      params.push(avatar);
+      params.push(safeAvatar);
     }
 
     if (category_id !== undefined) {
@@ -317,7 +346,10 @@ links.put('/:id', authMiddleware, requireRole('administrator', 'editor'), async 
 
 // Delete link
 links.delete('/:id', authMiddleware, requireRole('administrator', 'editor'), async (c) => {
-  const id = parseInt(c.req.param('id') || '');
+  const id = parseInt(c.req.param('id') || '', 10);
+  if (!isValidPositiveId(id)) {
+    return c.json({ code: 'rest_link_invalid', message: 'Invalid link ID.' }, 404);
+  }
 
   try {
     const link = await c.env.DB.prepare(`

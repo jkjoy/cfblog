@@ -8,23 +8,31 @@ export const useAuthStore = defineStore('auth', () => {
   const token = ref('');
   const user = ref<AdminUser | null>(null);
   const checking = ref(false);
+  const sessionChecked = ref(false);
   const hasUsers = ref(true);
+  const hasUsersChecked = ref(false);
   const authenticated = computed(() => !!user.value);
 
   function persistSession(response: AuthResponse) {
     user.value = response.user;
+    sessionChecked.value = true;
+    hasUsers.value = true;
+    hasUsersChecked.value = true;
   }
 
   function clearSession() {
     token.value = '';
     user.value = null;
+    sessionChecked.value = true;
   }
 
   async function checkSession() {
     if (user.value) return true;
+    if (sessionChecked.value) return false;
     checking.value = true;
     try {
       user.value = await apiJson<AdminUser>('/users/me');
+      sessionChecked.value = true;
       return true;
     } catch {
       clearSession();
@@ -35,9 +43,11 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   async function checkHasUsers() {
+    if (hasUsersChecked.value && hasUsers.value) return;
     try {
       const status = await apiJson<{ has_users: boolean }>('/users/registration-status');
       hasUsers.value = status.has_users;
+      hasUsersChecked.value = true;
     } catch {
       hasUsers.value = true;
     }

@@ -62,8 +62,14 @@ export interface ModerateCommentInput {
 export interface ModerateCommentResult {
   errorMessage?: string;
   errorStatus?: number;
+  honeypotTriggered?: boolean;
   status?: CommentStatus;
 }
+
+export const MAX_COMMENT_AUTHOR_NAME_LENGTH = 80;
+export const MAX_COMMENT_AUTHOR_EMAIL_LENGTH = 254;
+export const MAX_COMMENT_AUTHOR_URL_LENGTH = 500;
+export const MAX_COMMENT_CONTENT_LENGTH = 5000;
 
 function parseBoolean(value: unknown, fallback: boolean): boolean {
   if (value === undefined || value === null || value === '') {
@@ -95,13 +101,10 @@ export function normalizeEmail(value: unknown): string {
 }
 
 export function getRequestIp(c: any): string {
+  // Only trust Cloudflare's edge-injected header to prevent IP spoofing bypasses.
   const rawIp =
     c.req.header('CF-Connecting-IP') ||
     c.req.header('cf-connecting-ip') ||
-    c.req.header('X-Forwarded-For') ||
-    c.req.header('x-forwarded-for') ||
-    c.req.header('X-Real-IP') ||
-    c.req.header('x-real-ip') ||
     '';
 
   return String(rawIp)
@@ -239,6 +242,30 @@ async function hasApprovedCommentByEmail(env: Env, normalizedEmail: string): Pro
   return postCount > 0 || momentCount > 0;
 }
 
+async function isReservedAdminEmail(env: Env, normalizedEmail: string, settings: Record<string, any>): Promise<boolean> {
+  if (!normalizedEmail) {
+    return false;
+  }
+
+  const configuredAdminEmail = normalizeEmail(settings.admin_email);
+  if (configuredAdminEmail && configuredAdminEmail === normalizedEmail) {
+    return true;
+  }
+
+  try {
+    const existingStaff = await env.DB.prepare(
+      `SELECT 1 AS found FROM users WHERE LOWER(email) = ? AND status = 'active' AND role IN ('administrator', 'editor') LIMIT 1`,
+    ).bind(normalizedEmail).first<{ found: number }>();
+    return Number(existingStaff?.found || 0) === 1;
+  } catch {
+    return false;
+  }
+}
+
+function toSqliteTimestampFloor(isoTimestamp: string): string {
+  return isoTimestamp.slice(0, 19).replace('T', ' ');
+}
+
 async function isRateLimited(
   env: Env,
   table: CommentTable,
@@ -247,20 +274,27 @@ async function isRateLimited(
   security: CommentProtectionSettings,
 ): Promise<boolean> {
   const ipWindowStart = new Date(Date.now() - security.rateLimitSeconds * 1000).toISOString();
+  const ipWindowFloor = toSqliteTimestampFloor(ipWindowStart);
   const emailWindowStart = new Date(
     Date.now() - security.rateLimitWindowMinutes * 60 * 1000,
   ).toISOString();
+  const emailWindowFloor = toSqliteTimestampFloor(emailWindowStart);
 
   const [ipCount, emailCount] = await Promise.all([
     authorIp
-      ? queryCount(env, table, 'author_ip = ? AND julianday(created_at) >= julianday(?)', [authorIp, ipWindowStart])
+      ? queryCount(
+          env,
+          table,
+          'author_ip = ? AND created_at >= ? AND julianday(created_at) >= julianday(?)',
+          [authorIp, ipWindowFloor, ipWindowStart],
+        )
       : Promise.resolve(0),
     normalizedEmail
       ? queryCount(
           env,
           table,
-          'LOWER(author_email) = ? AND julianday(created_at) >= julianday(?)',
-          [normalizedEmail, emailWindowStart],
+          'LOWER(author_email) = ? AND created_at >= ? AND julianday(created_at) >= julianday(?)',
+          [normalizedEmail, emailWindowFloor, emailWindowStart],
         )
       : Promise.resolve(0),
   ]);
@@ -281,12 +315,13 @@ async function hasDuplicateComment(
   }
 
   const duplicateWindowStart = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+  const duplicateWindowFloor = toSqliteTimestampFloor(duplicateWindowStart);
 
   const count = await queryCount(
     env,
     table,
-    `${resourceColumn} = ? AND LOWER(author_email) = ? AND LOWER(TRIM(content)) = ? AND julianday(created_at) >= julianday(?)`,
-    [resourceId, normalizedEmail, content.toLowerCase(), duplicateWindowStart],
+    `${resourceColumn} = ? AND LOWER(author_email) = ? AND LOWER(TRIM(content)) = ? AND created_at >= ? AND julianday(created_at) >= julianday(?)`,
+    [resourceId, normalizedEmail, content.toLowerCase(), duplicateWindowFloor, duplicateWindowStart],
   );
 
   return count > 0;
@@ -300,8 +335,28 @@ export async function moderateCommentSubmission(
   const trimmedContent = String(input.content || '').trim();
   const normalizedAuthorUrl = String(input.authorUrl || '').trim().toLowerCase();
 
+  // Drop honeypot hits immediately without writing to D1 or firing webhooks.
   if (String(input.honeypot || '').trim()) {
-    return { status: 'spam' };
+    return {
+      errorMessage: '评论提交被系统拦截。',
+      errorStatus: 400,
+      honeypotTriggered: true,
+    };
+  }
+
+  if (trimmedContent.length > MAX_COMMENT_CONTENT_LENGTH) {
+    return {
+      errorMessage: `评论内容不能超过 ${MAX_COMMENT_CONTENT_LENGTH} 个字符。`,
+      errorStatus: 400,
+    };
+  }
+
+  // Prevent unauthenticated guests from impersonating site administrators or bypassing moderation via admin email.
+  if (!input.userId && await isReservedAdminEmail(input.env, normalizedEmail, input.settings)) {
+    return {
+      errorMessage: '该邮箱为站点管理员专用，请先登录后台后再发表评论。',
+      errorStatus: 403,
+    };
   }
 
   if (!input.userId && security.turnstileEnabled) {

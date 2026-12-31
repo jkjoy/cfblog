@@ -34,10 +34,10 @@ describe('public-site comment section markup', () => {
       VALUES ('admin_email', 'admin@example.com');
       INSERT INTO posts (id, title, slug, content, author_id, status, post_type, published_at)
       VALUES (1, '测试文章', 'test-post', '正文内容', 1, 'publish', 'post', '2026-12-01T10:00:00Z');
-      INSERT INTO comments (id, post_id, parent_id, author_name, author_email, content, status, created_at)
+      INSERT INTO comments (id, post_id, parent_id, author_name, author_email, content, status, user_id, created_at)
       VALUES
-        (1, 1, 0, '访客甲', 'guest@example.com', '第一条评论', 'approved', '2026-12-02T10:00:00Z'),
-        (2, 1, 1, '站长', 'admin@example.com', '感谢留言！', 'approved', '2026-12-02T11:00:00Z');
+        (1, 1, 0, '访客甲', 'guest@example.com', '第一条评论', 'approved', NULL, '2026-12-02T10:00:00Z'),
+        (2, 1, 1, '站长', 'admin@example.com', '感谢留言！', 'approved', 1, '2026-12-02T11:00:00Z');
     `);
 
     const response = await app.request('https://blog.example/test-post', {}, fixture.env, fixture.executionCtx);

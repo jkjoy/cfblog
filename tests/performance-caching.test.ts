@@ -251,6 +251,6 @@ describe('v2.1.0 request reduction, caching, and media CDN', () => {
     const redirectRes = await app.request('https://blog.example/media/uploads/2026/12/a.webp', {}, env);
     expect(redirectRes.status).toBe(301);
     expect(redirectRes.headers.get('location')).toBe('https://media.example.com/uploads/2026/12/a.webp');
-    expect(redirectRes.headers.get('cache-control')).toBe('public, max-age=86400');
+    expect(redirectRes.headers.get('cache-control')).toBe('public, max-age=86400, s-maxage=604800');
   });
 });
